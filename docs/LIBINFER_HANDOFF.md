@@ -42,7 +42,7 @@ be20561 (origin/main) publish version 0.0.5
 
 **Commit `9a5dce5`** — Added CUDA graph capture/replay + IO_COHERENCE managed memory:
 - `capture_cuda_graph(batch_size)` / `run_cuda_graph()` in engine.h/cpp
-- `Engine::new_managed()` / `Engine::new_cuda_graph_managed()` in lib.rs
+- `Engine::new_managed()` in lib.rs
 - Original 3-mode benchmark in saronic_demo_pipeline.rs
 
 ### Benchmark Results (4,096 iters + 15s sustained, Jetson AGX Orin 64GB)
