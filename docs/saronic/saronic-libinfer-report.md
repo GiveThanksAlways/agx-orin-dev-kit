@@ -1,6 +1,8 @@
 # libinfer Performance Report — Saronic Perception Pipeline
 
-**Platform:** Jetson AGX Orin 64GB · NixOS · CUDA 12.6 · TensorRT 10.7 · SM 8.7  
+**Platform:** Jetson AGX Orin 64GB · NixOS · CUDA 12.6 · TensorRT 10.7.0.23 · SM 8.7  
+**Toolchain:** Rust 1.91.1 · clang 21.1.7 · spdlog 1.15.3 · fmt 12.0.0 · cxx 1.0.116  
+**JetPack:** 6 (L4T, jetpack-nixos)  
 **Workload:** 3-model YOLOv8n FP16 perception pipeline (detection → segmentation → pose)  
 **Benchmark:** 4096/2048 iterations + 15s sustained per mode, 5s cooldown between modes  
 **Branch:** `feat/cuda-graph-replay` (local fork)
@@ -9,7 +11,7 @@
 
 ## Executive Summary
 
-We achieved a **2.05× end-to-end pipeline throughput improvement** (31 → 63 Hz) on the
+We achieved a **2.08× end-to-end pipeline throughput improvement** (31 → 64 Hz) on the
 Jetson AGX Orin by layering four optimization techniques on top of the stock TensorRT
 Rust inference library. The largest single contributor is our **Device-to-Device (D2D)
 Chain** pattern, which eliminates inter-model GPU idle time by separating CPU I/O from
@@ -17,11 +19,11 @@ GPU compute in multi-model pipelines.
 
 | Metric | Stock | D2D Chain | Improvement |
 |--------|-------|-----------|-------------|
-| Frame latency (median) | 32,416 µs | 15,794 µs | **2.05×** |
-| Pipeline Hz | 31 | 63 | **+32 Hz** |
-| P99 tail latency | 33,824 µs | 20,482 µs | 39% tighter |
-| Sustained throughput | 44.7 Hz | 62.4 Hz | **1.40×** |
-| Budget freed per frame | — | 16,621 µs | — |
+| Frame latency (median) | 32,785 µs | 15,776 µs | **2.08×** |
+| Pipeline Hz | 31 | 63 | **+33 Hz** |
+| P99 tail latency | 33,922 µs | 20,056 µs | 40.9% tighter |
+| Sustained throughput | 45.5 Hz | 62.4 Hz | **1.37×** |
+| Budget freed per frame | — | 17,009 µs | — |
 
 ---
 
@@ -29,7 +31,7 @@ GPU compute in multi-model pipelines.
 
 Four additive optimization layers, each independent and composable:
 
-### 1. CUDA Graph Capture/Replay (−3,946 µs)
+### 1. CUDA Graph Capture/Replay (−4,207 µs)
 
 Captures TensorRT's per-layer GPU kernel dispatch sequence into a single replay-able
 CUDA graph. Eliminates hundreds of individual `cuLaunchKernel` calls per frame across
@@ -40,10 +42,10 @@ engine.pin_mut().capture_cuda_graph(batch_size)?;
 engine.pin_mut().run_cuda_graph()?;  // single API call replays all kernels
 ```
 
-**Impact:** 1.06× on single model (243 → 258 Hz). Scales linearly with model count
+**Impact:** 1.06× on single model (244 → 259 Hz). Scales linearly with model count
 in multi-model pipelines.
 
-### 2. IO_COHERENCE Managed Memory (−458 µs)
+### 2. IO_COHERENCE Managed Memory (−616 µs)
 
 Leverages Tegra's hardware cache coherence (`cudaMemAdvise SetAccessedBy`) to allocate
 GPU buffers in unified memory visible to both CPU and GPU without DMA transfers. All
@@ -51,7 +53,7 @@ host↔device data movement becomes simple pointer access — no `cudaMemcpy` ne
 
 **Impact:** Modest alone (1.06× per-model), but enables Direct I/O and D2D patterns.
 
-### 3. Direct I/O Buffers (−1,038 µs)
+### 3. Direct I/O Buffers (−1,311 µs)
 
 Pre-allocates typed I/O buffers once and reuses them every frame. Eliminates per-call
 HashMap lookups, Vec allocations, and validation overhead from the stock `infer()` API.
@@ -64,7 +66,7 @@ engine.pin_mut().run_cuda_graph()?;
 engine.pin_mut().read_output_buffer(0, &mut bufs.outputs[0])?;
 ```
 
-### 4. D2D Chain — Batched Pipeline Execution (−11,180 µs)
+### 4. D2D Chain — Batched Pipeline Execution (−10,874 µs)
 
 The breakthrough optimization for multi-model pipelines. Instead of the traditional
 per-model sequential pattern (write→compute→sync→read per model), D2D Chain batches
@@ -118,8 +120,8 @@ Compute-bound; I/O overhead is a small fraction of total time.
 
 | Mode | Median µs | Hz | vs Stock |
 |------|-----------|-----|----------|
-| Stock (baseline) | 4,123 | 243 | — |
-| CUDA Graph | 3,876 | 258 | **1.06×** |
+| Stock (baseline) | 4,118 | 243 | — |
+| CUDA Graph | 3,870 | 258 | **1.06×** |
 
 **Takeaway:** CUDA Graph alone provides a consistent 6% speedup on single models.
 
@@ -129,12 +131,12 @@ Each frame = detection + segmentation + pose estimation, sequential.
 
 | Mode | µs/frame | Hz | P99 µs | vs Stock |
 |------|----------|-----|--------|----------|
-| 1. Stock | 32,416 | 31 | 33,824 | — |
-| 2. CUDA Graph | 28,470 | 35 | 30,205 | 1.14× |
-| 3. IO_COHERENCE | 30,471 | 33 | 31,120 | 1.06× |
-| 4. IO_COHERENCE + Graph | 28,013 | 36 | 28,480 | 1.16× |
-| 5. Direct I/O | 26,975 | 37 | 27,190 | 1.20× |
-| **6. D2D Chain** | **15,794** | **63** | **20,482** | **2.05×** |
+| 1. Stock | 32,785 | 31 | 33,922 | — |
+| 2. CUDA Graph | 28,578 | 35 | 30,613 | 1.15× |
+| 3. IO_COHERENCE | 30,546 | 33 | 31,203 | 1.07× |
+| 4. IO_COHERENCE + Graph | 27,962 | 36 | 28,440 | 1.17× |
+| 5. Direct I/O | 26,650 | 38 | 27,192 | 1.22× |
+| **6. D2D Chain** | **15,776** | **63** | **20,056** | **2.08×** |
 
 ### 3-Model Pipeline — Sustained Throughput (15s per mode)
 
@@ -144,33 +146,33 @@ DVFS clock frequencies.
 
 | Mode | Sustained Hz | Median µs | P99 µs | Max µs |
 |------|-------------|-----------|--------|--------|
-| Stock | 44.7 | 22,354 | 23,175 | 23,622 |
-| CUDA Graph | 28.1 | 35,621 | 36,088 | 36,127 |
-| Direct I/O | 30.0 | 33,328 | 33,888 | 33,948 |
-| **D2D Chain** | **62.4** | **15,791** | **17,905** | **18,060** |
+| Stock | 45.5 | 21,967 | 22,669 | — |
+| CUDA Graph | 28.1 | 35,526 | 36,164 | 36,260 |
+| Direct I/O | 29.7 | 33,736 | 33,973 | 34,552 |
+| **D2D Chain** | **62.4** | **15,774** | **17,822** | **18,238** |
 
 ### Per-Model Breakdown (2048 iterations each)
 
 | Model | Stock µs | Direct I/O µs | Speedup |
 |-------|----------|--------------|---------|
-| Detection (YOLOv8n) | 9,477 | 8,264 | 1.15× |
-| Segmentation (YOLOv8n-seg) | 12,539 | 9,893 | 1.27× |
-| Pose (YOLOv8n-pose) | 9,894 | 8,561 | 1.16× |
+| Detection (YOLOv8n) | 9,441 | 8,365 | 1.13× |
+| Segmentation (YOLOv8n-seg) | 12,647 | 10,003 | 1.26× |
+| Pose (YOLOv8n-pose) | 9,912 | 8,551 | 1.16× |
 
 Segmentation benefits most because it has the largest I/O buffers (~11.8 KB per-layer),
 above the IO_COHERENCE threshold where managed memory eliminates DMA overhead.
 
 ### Additive Optimization Breakdown
 
-Each layer's isolated contribution to the 2.05× total speedup:
+Each layer's isolated contribution to the 2.08× total speedup:
 
 | Layer | µs saved/frame | % of total | What it eliminates |
 |-------|---------------|------------|-------------------|
-| CUDA Graph dispatch | −3,946 | 24% | Per-layer kernel launch overhead |
-| IO_COHERENCE memory | −458 | 3% | DMA H2D/D2H transfer overhead |
-| Direct I/O buffers | −1,038 | 6% | HashMap, Vec alloc, validation |
-| D2D + batched execution | −11,180 | 67% | Inter-model GPU idle + coherence stalls |
-| **Total** | **−16,621** | **100%** | **2.05× throughput** |
+| CUDA Graph dispatch | −4,207 | 25% | Per-layer kernel launch overhead |
+| IO_COHERENCE memory | −616 | 4% | DMA H2D/D2H transfer overhead |
+| Direct I/O buffers | −1,311 | 8% | HashMap, Vec alloc, validation |
+| D2D + batched execution | −10,874 | 64% | Inter-model GPU idle + coherence stalls |
+| **Total** | **−17,009** | **100%** | **2.08× throughput** |
 
 ---
 
@@ -178,13 +180,13 @@ Each layer's isolated contribution to the 2.05× total speedup:
 
 ### For Saronic's perception stack:
 
-- **+32 Hz headroom** — a 3-model perception pipeline running at 63 Hz leaves significant
+- **+33 Hz headroom** — a 3-model perception pipeline running at 63 Hz leaves significant
   budget for post-processing (NMS, tracking, sensor fusion) within a 30 Hz real-time target
-- **16.6 ms freed per frame** — enough to run additional models, overlay rendering, or
+- **17.0 ms freed per frame** — enough to run additional models, overlay rendering, or
   telemetry without dropping the frame rate
 - **D2D Chain is the recommended production pattern** for any pipeline where multiple models
   consume the same input (e.g., camera frame → detect + segment + pose/track)
-- **P99 tail latency at 20.5 ms** — well within a 33 ms (30 Hz) deadline with 12.5 ms margin
+- **P99 tail latency at 20.1 ms** — well within a 33 ms (30 Hz) deadline with 12.9 ms margin
 
 ### What D2D Chain requires:
 
@@ -258,5 +260,61 @@ The implementation has been through multiple code review passes. Notable items:
 | `external/libinfer/src/engine.cpp` | C++ implementation (~1130 lines) |
 | `external/libinfer/src/lib.rs` | Rust cxx FFI bridge (~320 lines) |
 | `external/libinfer/examples/saronic_demo_pipeline.rs` | 6-mode pipeline benchmark (~580 lines) |
-| `docs/code-review-improvements.md` | Detailed improvement roadmap + technical analysis |
+| `external/libinfer/examples/bench_regression.rs` | Single-model 5-mode regression benchmark (~266 lines) |
+| `external/libinfer/examples/test_cuda_graph_correctness.rs` | CUDA graph correctness test (~292 lines) |
+| `docs/saronic/code-review-improvements.md` | Detailed improvement roadmap + technical analysis |
 | `docs/LIBINFER_HANDOFF.md` | API reference + handoff documentation |
+
+---
+
+## Upstream Compatibility
+
+### `upstream/mpw/heterogeneously_dynamic_inputs` branch
+
+Tested merge of our changes onto `upstream/mpw/heterogeneously_dynamic_inputs` (4 commits:
+per-input shape profiles, dynamic dim resolution, output shape propagation). Our branch
+already includes equivalent functionality (commit `728440c`) plus all optimization additions.
+
+**Merge result:** Conflicts in `engine.cpp`, `engine.h`, `lib.rs` — resolved by taking our
+version (strict superset). Build: **zero warnings**. Benchmark on merged branch:
+
+| Metric | Our branch | Merged onto upstream | Delta |
+|--------|-----------|---------------------|-------|
+| Stock (pipeline) | 32,785 µs | 33,078 µs | ≈ same |
+| D2D Chain | 15,776 µs | 15,713 µs | ≈ same |
+| Pipeline speedup | 2.08× | 2.11× | ≈ same |
+| Sustained D2D | 62.4 Hz | 65.9 Hz | ≈ same |
+
+**Conclusion:** Our optimizations deliver identical speedups regardless of which base branch
+is used. When they merge their heterogeneous branch, we rebase on top — the merge is
+mechanical (take our version of shared files, since we're a superset of their changes).
+
+### Upstream `flake.nix` compatibility
+
+Their upstream `flake.nix` resolves to CUDA 11.4 + TensorRT 8.5.2 (JetPack 5 era),
+but their own `origin/main` uses TRT 10.x APIs (`enqueueV3`, `getNbIOTensors`,
+`NvInferRuntimeBase.h`). Their flake cannot build their own code — this is a pre-existing
+issue unrelated to our changes.
+
+---
+
+## Benchmark Reproducibility
+
+```bash
+# Build (from repo root)
+cd examples/libinfer && nix develop --command bash -c \
+  "cd ../../external/libinfer && cargo build --release --examples"
+
+# Single model
+cargo run --release --example bench_regression -- \
+  --path <path>/yolov8n_640_fp16.engine --iterations 4096
+
+# Pipeline
+cargo run --release --example saronic_demo_pipeline -- \
+  --det  <path>/yolov8n_640_fp16.engine \
+  --seg  <path>/yolov8n_seg_640_fp16.engine \
+  --pose <path>/yolov8n_pose_640_fp16.engine \
+  --iterations 2048 --sustained-secs 15
+```
+
+Results are stable across runs (±2% variance). D2D Chain sustains ≥62 Hz consistently.

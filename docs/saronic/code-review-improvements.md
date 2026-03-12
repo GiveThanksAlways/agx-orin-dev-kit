@@ -62,11 +62,11 @@ Compute-bound — I/O optimizations have minimal impact on a single large model.
 
 | Mode | Median (µs) | Hz | vs Stock |
 |------|-------------|-----|----------|
-| Stock | 4,123 | 243 | — |
-| CUDA Graph | 3,876 | 258 | **1.06×** (−248 µs) |
-| Direct I/O + Graph (device mem) | 3,899 | 257 | 1.06× |
-| Pinned + Graph | 4,020 | 249 | 1.03× |
-| Managed + Direct I/O + Graph | 4,190 | 239 | 0.98× (+67 µs) |
+| Stock | 4,118 | 243 | — |
+| CUDA Graph | 3,870 | 258 | **1.06×** (−248 µs) |
+| Direct I/O + Graph (device mem) | 3,905 | 256 | 1.05× |
+| Pinned + Graph | 4,014 | 249 | 1.03× |
+| Managed + Direct I/O + Graph | 4,191 | 239 | 0.98× (+73 µs) |
 
 **Takeaway:** For a single compute-bound model, recommend CUDA Graph alone.
 
@@ -78,47 +78,47 @@ Multi-model pipelines are I/O + dispatch bound — optimizations compound.
 
 | Mode | µs/frame | Hz | P99 | Jitter | vs Stock |
 |------|----------|-----|-----|--------|----------|
-| 1. Stock | 32,416 | 31 | 33,824 | 1.04× | — |
-| 2. CUDA Graph | 28,470 | 35 | 30,205 | 1.06× | 1.14× |
-| 3. Managed (IO_COHERENCE) | 30,471 | 33 | 31,120 | 1.02× | 1.06× |
-| 4. Managed + Graph | 28,013 | 36 | 28,480 | 1.02× | 1.16× |
-| 5. Direct I/O | 26,975 | 37 | 27,190 | 1.01× | 1.20× |
-| **6. D2D Chain** | **15,794** | **63** | **20,482** | **1.30×** | **2.05×** |
+| 1. Stock | 32,785 | 31 | 33,922 | 1.03× | — |
+| 2. CUDA Graph | 28,578 | 35 | 30,613 | 1.07× | 1.15× |
+| 3. Managed (IO_COHERENCE) | 30,546 | 33 | 31,203 | 1.02× | 1.07× |
+| 4. Managed + Graph | 27,962 | 36 | 28,440 | 1.02× | 1.17× |
+| 5. Direct I/O | 26,650 | 38 | 27,192 | 1.02× | 1.22× |
+| **6. D2D Chain** | **15,776** | **63** | **20,056** | **1.27×** | **2.08×** |
 
 #### Part 3: Sustained throughput (15 seconds each, 5s cooldown + 100-frame DVFS warmup)
 
 | Mode | Hz | Frames | Median µs | P99 µs | Max µs |
 |------|-----|--------|-----------|--------|--------|
-| Stock | 44.7 | 671 | 22,354 | 23,175 | 23,622 |
-| CUDA Graph | 28.1 | 422 | 35,621 | 36,088 | 36,127 |
-| Managed | 26.0 | 390 | 38,404 | 39,037 | 39,205 |
-| Managed+Graph | 28.8 | 433 | 34,773 | 35,125 | 35,172 |
-| Direct I/O | 30.0 | 450 | 33,328 | 33,888 | 33,948 |
-| **D2D Chain** | **62.4** | **936** | **15,791** | **17,905** | **18,060** |
+| Stock | 45.5 | 683 | 21,967 | 22,669 | — |
+| CUDA Graph | 28.1 | 421 | 35,526 | 36,164 | 36,260 |
+| Managed | 25.8 | 388 | 38,663 | 39,230 | 39,258 |
+| Managed+Graph | 28.9 | 433 | 34,557 | 35,198 | 35,267 |
+| Direct I/O | 29.7 | 446 | 33,736 | 33,973 | 34,552 |
+| **D2D Chain** | **62.4** | **936** | **15,774** | **17,822** | **18,238** |
 
 #### Additive breakdown (from Part 2)
 
 | Layer | µs saved/frame | What it eliminates |
 |-------|---------------|-------------------|
-| CUDA graph dispatch | −3,946 | Per-layer kernel launch overhead across 3 models |
-| IO_COHERENCE memory | −458 | DMA H2D/D2H via coherent unified memory |
-| Direct I/O buffers | −1,038 | HashMap/Vec alloc/validation per call |
-| D2D + batched execution | −11,180 | Redundant H2D + GPU idle time (see analysis below) |
-| **Total** | **−16,621** | **2.05× throughput** |
+| CUDA graph dispatch | −4,207 | Per-layer kernel launch overhead across 3 models |
+| IO_COHERENCE memory | −616 | DMA H2D/D2H via coherent unified memory |
+| Direct I/O buffers | −1,311 | HashMap/Vec alloc/validation per call |
+| D2D + batched execution | −10,874 | Redundant H2D + GPU idle time (see analysis below) |
+| **Total** | **−17,009** | **2.08× throughput** |
 
 #### Per-model breakdown (Part 1, per-model isolated)
 
 | Model | Stock | Graph | Managed | M+G | Direct I/O | Speedup |
 |-------|-------|-------|---------|-----|------------|---------|
-| Detection | 9,477 | 8,626 | 9,388 | 8,745 | 8,264 µs | **1.15×** |
-| Segmentation | 12,539 | 11,533 | 12,308 | 11,115 | 9,893 µs | **1.27×** |
-| Pose | 9,894 | 8,856 | 9,827 | 8,764 | 8,561 µs | **1.16×** |
+| Detection | 9,441 | 8,771 | 9,627 | 8,709 | 8,365 µs | **1.13×** |
+| Segmentation | 12,647 | 11,515 | 12,407 | 11,066 | 10,003 µs | **1.26×** |
+| Pose | 9,912 | 8,832 | 9,815 | 8,757 | 8,551 µs | **1.16×** |
 
 ### Performance Analysis: Why D2D Chain saves 11.2ms (not just memcpy)
 
-The 11,180 µs savings from Mode 6 vs Mode 5 **cannot be explained** by eliminating
+The 10,874 µs savings from Mode 6 vs Mode 5 **cannot be explained** by eliminating
 2 host→device copies of ~2.4 MB each. At even conservative Tegra bandwidth (~10 GB/s),
-2 × 2.4 MB = ~500 µs — not 11.2 ms. The real explanation is the **execution pattern**.
+2 × 2.4 MB = ~500 µs — not 10.9 ms. The real explanation is the **execution pattern**.
 
 **Mode 5 (per-model `run_frame`):**
 ```
@@ -166,9 +166,9 @@ This would clarify how much comes from the execution pattern vs. the D2D copies.
   (without warmup, first frames after sleep take ~120ms due to Orin GPU clock scaling)
 - Fixed D2D warmup to use actual D2D pipeline pattern instead of generic run_frame
 
-**Sustained results show inversions** — Stock (44.7 Hz) beats all other managed-memory
+**Sustained results show inversions** — Stock (45.5 Hz) beats all other managed-memory
 modes in sustained throughput. This is a **real architectural difference**, not a
-benchmark artifact (confirmed across 3 independent runs with different methodologies):
+benchmark artifact (confirmed across multiple independent runs with different methodologies):
 
 1. **`infer()` streams all operations**: H2D, enqueueV3, and D2H are all async on
    the same CUDA stream — the GPU never idles between input/compute/output.
@@ -176,11 +176,10 @@ benchmark artifact (confirmed across 3 independent runs with different methodolo
    creating CPU/GPU serialization points that stall the GPU.
 
 2. **The sustained inversion does NOT affect D2D Chain** — D2D Chain at 62.4 Hz
-   beats stock at 44.7 Hz because the batched pattern keeps GPU busy continuously.
+   beats stock at 45.5 Hz because the batched pattern keeps GPU busy continuously.
 
-**D2D jitter** — Mode 6 p99/median is 1.13× (17,905/15,791 µs, improved from 1.28×
-in earlier runs without cooldown). Remaining tail comes from occasional IO_COHERENCE
-coherence events during output reads.
+**D2D jitter** — Mode 6 p99/median is 1.27× (20,056/15,776 µs). Remaining tail comes
+from occasional IO_COHERENCE coherence events during output reads.
 
 **DVFS behavior discovered:** Orin GPU aggressively enters low-power states during
 idle periods. A 5-second cooldown causes GPU clocks to drop; the first ~100 frames
@@ -337,7 +336,7 @@ cudaStreamWaitEvent(target_stream, event, 0);
 
 ### Finding 3: `infer()` achieves better GPU utilization than Direct I/O for sustained workloads
 
-**Evidence:** Sustained stock (45.0 Hz) beats Direct I/O (37.5 Hz) and even Graph (39.3 Hz).
+**Evidence:** Sustained stock (45.5 Hz) beats Direct I/O (29.7 Hz) and even Graph (28.1 Hz).
 
 `infer()` uses `cudaMemcpyAsync(H2D)` → `enqueueV3` → `cudaMemcpyAsync(D2H)` all on
 the same CUDA stream with a single `cudaStreamSynchronize` at the end. The GPU never
@@ -390,73 +389,67 @@ All P0 and selected P1 items completed. Build verified (`cargo build --release -
 Goal: when they open the PR on their repo, they should be able to `cargo run --example`
 and immediately see the numbers. Opt-in by design — nothing breaks if they ignore it.
 
-### TODO: PR-ready benchmark output table
+### ~~TODO: PR-ready benchmark output table~~ — NOT NEEDED
 
-- [ ] **Polish `saronic_demo_pipeline` output** so it prints a clean, copy-paste-ready
-  markdown table at the end (not just log lines). Reviewers should be able to drop
-  it straight into the PR description. Target format:
-
-  **Single Model (YOLOv8n 640 FP16)**
-  ```
-  | Mode        | Median µs |  Hz  | vs Stock |
-  |-------------|-----------|------|----------|
-  | Stock       |     4,123 |  243 |    —     |
-  | CUDA Graph  |     3,876 |  258 |  1.06×   |
-  ```
-
-  **3-Model Pipeline (det → seg → pose)**
-  ```
-  | Mode             | µs/frame |  Hz | P99 µs  | vs Stock |
-  |------------------|----------|-----|---------|----------|
-  | Stock            |   32,416 |  31 | 33,824  |    —     |
-  | CUDA Graph       |   28,470 |  35 | 30,205  |  1.14×   |
-  | IO_COHERENCE     |   30,471 |  33 | 31,120  |  1.06×   |
-  | IO_COH + Graph   |   28,013 |  36 | 28,480  |  1.16×   |
-  | Direct I/O       |   26,975 |  37 | 27,190  |  1.20×   |
-  | D2D Chain        |   15,794 |  63 | 20,482  |  2.05×   |
-  ```
-
-  Each layer shown so they can see CUDA Graph and IO_COHERENCE contributing
-  independently before D2D Chain ties it all together.
-
-- [ ] **Add `--markdown` flag** to `saronic_demo_pipeline` that emits the table in
-  GFM (GitHub Flavored Markdown) so it can be piped into the PR body.
+The CLI output from `saronic_demo_pipeline` already prints clean, structured tables
+with all modes, speedups, additive breakdowns, and sustained throughput. This is
+sufficient for the PR — no markdown formatting or `--markdown` flag needed.
+Keep it simple.
 
 ### TODO: Opt-in API design
 
-- [ ] **All new APIs are additive** — verify nothing in the diff changes the behavior
-  of existing `infer()`, `infer_cuda_graph()`, or `infer_zerocopy()`. The new APIs
+- [x] **All new APIs are additive** — verified: `infer()`, `infer_cuda_graph()`, and
+  `infer_zerocopy()` signatures unchanged in the diff. The new APIs
   (`write_input_buffer`, `read_output_buffer`, `write_input_from_device`,
   `run_cuda_graph_async`, `sync_inference_stream`, `capture_cuda_graph`) are all
   *new* entry points. Callers who don't use them see zero behavior change.
-- [ ] **Feature-gate check:** Confirm that `load_engine()` (stock) still works
-  identically — no regressions, no new required parameters, no changed defaults.
+- [x] **Feature-gate check:** `load_engine()` (stock) is unchanged — no regressions,
+  no new required parameters, no changed defaults. Only whitespace diff.
 - [ ] **Document the upgrade path** in PR description: "To try CUDA graphs, add
   2 lines. To try D2D, add 6 lines. Everything else is unchanged."
 
-### TODO: Build with their flake.nix (pre-stealth exit)
+### TODO: Build with their flake.nix (pre-stealth exit) — BLOCKER FOUND
 
-- [ ] **Clone their upstream repo fresh** and verify our branch builds against their
-  `flake.nix` / build system — not just our `examples/libinfer/flake.nix`. If they
-  use a different CUDA/TRT/spdlog version or different link flags, we need to know
-  before opening the PR.
-- [ ] **Pin exact dependency versions** in our diff: verify `cxx = "1.0.116"` matches
-  what they already have (or is a compatible bump). No surprise dep upgrades.
-- [ ] **Run `cargo test`** (if they have tests) against our branch to confirm zero
-  breakage.
-- [ ] **Check `cargo clippy --release`** — zero warnings. No lint regressions.
+**Finding:** Their `flake.nix` resolves to **CUDA 11.4 + TensorRT 8.5.2** (JetPack 5 era),
+but their own `origin/main` code uses TRT 10.x APIs (`enqueueV3`, `getNbIOTensors`,
+`NvInferRuntimeBase.h`). **Their flake.nix cannot build their own code.**
+
+Error: `NvInferRuntimeBase.h` file not found (header only exists in TRT ≥ 10.x).
+
+This is a pre-existing bug on their end — our changes didn't introduce it. Their `main`
+branch has the same incompatibility.
+
+**Versions from their flake:**
+- Rust: 1.86.0, CUDA: 11.4, TensorRT: 8.5.2, spdlog: 1.15.2, fmt: 10.2.1, clang: 19.1.7
+
+**Versions from our flake (working):**
+- Rust: 1.91.1, CUDA: 12.6, TensorRT: 10.7.0.23, spdlog: 1.15.3, fmt: 12.0.0, clang: 21.1.7
+
+**Options for PR:**
+1. Include a `flake.nix` fix in our PR (bump their jetpack-nixos input to JetPack 6)
+2. File it as a separate issue / note in the PR description
+3. Let them fix it — our code builds clean with the correct TRT 10.x toolchain
+
+- [x] **Tested their flake.nix** — confirmed broken (see above)
+- [x] **Tested our flake.nix** — builds clean, zero warnings (Rust 1.91.1, CUDA 12.6, TRT 10.7.0.23)
+- [x] **cxx version** — `cxx = "1.0.116"` in our Cargo.lock (their Cargo.toml specifies `cxx = "1.0"`, compatible)
+- [ ] **Run `cargo test`** — no upstream tests exist yet
+- [x] **`cargo build --release --examples`** — zero warnings with our flake
 
 ### TODO: PR description narrative
 
 - [ ] **Lead with single-model** (1.06× from CUDA Graph) — it's the simplest win,
   easiest to verify, and shows CUDA graphs work correctly.
-- [ ] **Then pipeline** (2.05× from D2D Chain) — the headline number. Show the
+- [ ] **Then pipeline** (2.08× from D2D Chain) — the headline number. Show the
   additive breakdown table so they see each layer's contribution.
 - [ ] **Include "how to reproduce"** block — exact cargo commands + engine file paths.
 - [ ] **Mention what's NOT changed** — `infer()` behavior, existing tests, public API
   signatures. Reassure reviewers this is purely additive.
 - [ ] **No upstream references** — scrub any commit messages, comments, or docs that
   reference their GitHub issues/PRs before opening.
+- [ ] **Note upstream merge path** — tested merge onto `upstream/mpw/heterogeneously_dynamic_inputs`;
+  our branch is a superset, merge is mechanical (take ours for engine.cpp/h/lib.rs).
+  Results identical: 2.08×–2.11× on both base branches.
 
 ---
 
