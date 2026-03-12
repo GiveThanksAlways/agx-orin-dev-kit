@@ -1,136 +1,86 @@
-# Code Audit: NV Backend Optimization Campaign
+# Code Audit: Tegra NV Backend for Tinygrad Upstream PR
 
-## Overview
+**Branch:** `planet-nix-tinygrad` (squashed from `refactor-2`)
+**Merge base:** `16ae96fa58` (tinygrad upstream)
+**Date:** 2026-03-12
 
-This document series walks through every change made to bring **tinygrad's NV
-backend** to the **Jetson Orin AGX 64GB**, achieving a **7.6× speedup** over the
-unoptimized baseline and **143% of llama.cpp's performance** on LLaMA 1B Q6_K
-inference (36.71 tok/s vs 25.7 tok/s).
+## Summary
 
-## What Changed
+This change adds **Jetson Orin iGPU support** to tinygrad's existing NV backend.
+Two files are touched:
 
-The work spans **10 commits** in the tinygrad submodule and **~20 commits** in
-the parent jetpack-nixos repo. The core changes are in 5 tinygrad source files:
-
-| File | Lines Changed | What It Does |
+| File | Lines | What It Does |
 |---|---|---|
-| `ops_nv.py` | +766 | **TegraIface**: Full nvgpu/nvmap backend for Jetson |
-| `heuristic.py` | +33 / -22 | **Matvec fix**: Enable matvec for fp16 CAST/MUL chains |
-| `search.py` | +3 / -1 | **BEAM fix**: Use fork context on Linux |
-| `ptx.py` | +2 / -1 | **PTX fix**: Decompose vector loads for alignment |
-| `compiler_cuda.py` | +2 | **NixOS fix**: CUDA include path for nix-develop |
+| `tinygrad/runtime/support/nv/tegradev.py` | +292 (new file) | TegraIface: nvgpu/nvmap ioctl backend |
+| `tinygrad/runtime/ops_nv.py` | +19 / -8 (net +11) | Integration hooks (6 `is_tegra()` guards + import) |
+
+**Total token-counted lines:** 250 (tegradev.py) out of 21,635 total repo.
+Under the 24,000 CI budget with 2,365 lines of headroom.
+
+## What It Does
+
+On desktop, tinygrad talks to NVIDIA GPUs via either:
+- **NVKIface** — NVIDIA kernel driver RM ioctls (`/dev/nvidiactl`)
+- **PCIIface** — bare-metal PCI BAR access (`/dev/nvidia0`)
+
+Neither works on Jetson Orin because the iGPU uses a different kernel driver
+(`nvgpu.ko` + `nvmap.ko`). **TegraIface** translates tinygrad's RM-style API
+into nvgpu/nvmap equivalents so the rest of the NV backend (queues, shaders, QMD)
+works unchanged.
+
+```
+tinygrad HCQ (unchanged)
+    │
+    ├── NVKIface  ← desktop: /dev/nvidiactl (RM ioctls)
+    ├── PCIIface  ← desktop: PCI BAR0/BAR1 (bare metal)
+    └── TegraIface ← NEW: /dev/nvgpu/igpu0/ctrl + /dev/nvmap
+```
+
+## CI / Linter Status
+
+| Check | Status | Notes |
+|---|---|---|
+| `ruff check` | ✅ PASS | All rules pass |
+| `pylint --indent/whitespace` | ✅ PASS | 10.00/10 |
+| `mypy` | ✅ PASS | 0 issues on both files |
+| `sz.py` (line count) | ✅ 21,635 < 24,000 | 250 token-counted lines added |
+| `MOCKGPU=1` CI tests | ✅ no impact | TegraIface skipped (no `/dev/nvgpu`) |
 
 ## Reading Order
 
-1. **[01-overview.md](01-overview.md)** — This file. Architecture context + reading guide.
-2. **[02-tegra-iface.md](02-tegra-iface.md)** — The big one. TegraIface implementation (nvgpu/nvmap).
-3. **[03-heuristic-matvec.md](03-heuristic-matvec.md)** — The 7.6× speedup. Matvec pattern matching.
-4. **[04-runtime-fixes.md](04-runtime-fixes.md)** — QMD race, VA collisions, copyout optimization.
-5. **[05-toolchain-fixes.md](05-toolchain-fixes.md)** — BEAM search, PTX, NixOS compiler paths.
-6. **[06-parent-repo.md](06-parent-repo.md)** — NixOS configs, benchmarks, frameworks, projects.
+1. **[01-overview.md](01-overview.md)** — This file. Context + reading guide.
+2. **[02-tegradev-line-by-line.md](02-tegradev-line-by-line.md)** — Every line of tegradev.py annotated.
+3. **[03-ops-nv-changes.md](03-ops-nv-changes.md)** — Every ops_nv.py change explained.
+4. **[04-minimization-notes.md](04-minimization-notes.md)** — What can be deleted/trimmed.
+5. **[05-ci-and-linting.md](05-ci-and-linting.md)** — How to run their linter, tests, and CI.
+6. **[06-risk-assessment.md](06-risk-assessment.md)** — Anti-slop checks, risk areas, reviewer concerns.
 
-## Background: How GPUs Work on Jetson
+## Three Old Commits Check
 
-### The Hardware
+You asked about commits `3c1fcf134`, `8b367fd0c`, `18864c791`. All features
+are present in `planet-nix-tinygrad`:
 
-The Jetson Orin AGX 64GB has an **integrated GPU** (iGPU) — the `ga10b`. Unlike
-discrete GPUs (dGPUs) that have their own VRAM connected via PCIe, the iGPU
-shares the SoC's **64GB LPDDR5** memory with the CPU. This is called **unified
-memory**.
+| Old Commit | Feature | Present in planet-nix-tinygrad? |
+|---|---|---|
+| `3c1fcf134` | Initial TegraIface (inline in ops_nv.py) | ✅ Refactored to tegradev.py |
+| `8b367fd0c` | Per-channel small buffers (SETUP_BIND fix) | ✅ tegradev.py lines 165-185 |
+| `18864c791` | `_tegra_signal` + `_NVMAP_TAG` | ✅ ops_nv.py:131,164,636 + tegradev.py:98 |
 
-```
-┌─────────────────────────────────────────────┐
-│                Orin SoC                      │
-│  ┌──────────────┐   ┌──────────────┐        │
-│  │  ARM Cortex  │   │   ga10b GPU  │        │
-│  │  A78AE × 12  │   │  SM 8.7      │        │
-│  │  (CPU)       │   │  2048 cores  │        │
-│  └──────┬───────┘   └──────┬───────┘        │
-│         │                  │                 │
-│         └────────┬─────────┘                 │
-│                  │                           │
-│          ┌───────▼───────┐                   │
-│          │  SMMU (IOMMU) │ ← IO-coherent     │
-│          └───────┬───────┘                   │
-│                  │                           │
-│          ┌───────▼───────┐                   │
-│          │   64GB LPDDR5  │ ← ~204 GB/s peak │
-│          │   (unified)    │   ~102 GB/s eff.  │
-│          └───────────────┘                   │
-└─────────────────────────────────────────────┘
-```
+Nothing was lost in the refactor.
 
-Key implications:
-- **No PCIe transfer**: CPU and GPU see the same physical memory
-- **IO-coherent SMMU**: After GPU writes, CPU can read directly (no flush needed)
-- **Memory-bandwidth-bound**: LLM decode reads all model weights per token
-- **40-bit VA space**: GPU virtual addresses are 40 bits (1 TB), not 48 bits
+## Key Architecture
 
-### The Software Stack
+1. **Separate file** (`tegradev.py`) — matches `nvdev.py` pattern. Keeps the
+   ops_nv.py diff to 11 net lines.
 
-NVIDIA's Jetson uses a different kernel driver than desktop GPUs:
+2. **Duck-typed interface** — no abstract base class. TegraIface provides the
+   same methods as NVKIface/PCIIface: `rm_alloc`, `rm_control`, `alloc`, `free`,
+   `map`, `setup_usermode`, `setup_vm`, `setup_gpfifo_vm`, `sleep`, `device_fini`.
 
-| Desktop (dGPU) | Jetson (iGPU) |
-|---|---|
-| `nvidia.ko` (proprietary) | `nvgpu.ko` (open-source, in-tree) |
-| NVIDIA RM (Resource Manager) | nvgpu ioctl interface |
-| PCIe BAR access | MMIO via `/dev/nvgpu/igpu0/ctrl` |
-| Separate VRAM | Unified RAM via `/dev/nvmap` |
-| UVM (unified virtual memory) | Native unified memory |
+3. **`_select_iface` ordering** — `select_first_inited` tries each in order.
+   On desktop, NVKIface/PCIIface succeed first and TegraIface is never reached.
+   On Orin, TegraIface's `__init__` finds `/dev/nvgpu/igpu0/ctrl` and succeeds.
+   Can also force with `NV_IFACE=Tegra`.
 
-Tinygrad's existing NV backend (`NVKIface` and `PCIIface`) talks to the desktop
-RM driver. **TegraIface** is our new backend that talks to `nvgpu.ko` instead.
-
-### The HCQ Execution Model
-
-Tinygrad uses **HCQ (Hardware Command Queue)** for GPU execution:
-
-1. **Compile**: Python tensor operations → PTX assembly → CUBIN binary
-2. **Prepare**: Allocate buffers, set up kernel arguments (QMD)
-3. **Submit**: Write commands to the GPU's **GPFIFO** ring buffer
-4. **Execute**: GPU reads GPFIFO, executes compute kernels
-5. **Signal**: GPU writes completion signal, CPU polls for it
-
-The GPFIFO (GPU FIFO) is a circular buffer in GPU-visible memory. Each entry
-points to a **pushbuffer** (a list of GPU commands). The CPU writes entries and
-rings a **doorbell** (an MMIO register) to wake the GPU.
-
-```
-CPU                          GPU
- │                            │
- │ Write pushbuffer commands  │
- │ Write GPFIFO entry         │
- │ Ring doorbell (MMIO)       │
- │───────────────────────────►│
- │                            │ Read GPFIFO entry
- │                            │ Read pushbuffer
- │                            │ Execute compute kernel
- │                            │ Write signal value
- │◄───────────────────────────│
- │ Poll signal (memory read)  │
- │ Done!                      │
-```
-
-## The Optimization Journey
-
-### Phase 0: P0 — VA Window Fix (commit `6977530dc`)
-The GPU has special memory "windows" at fixed virtual addresses (0xFD..., 0xFE...)
-for shared/local memory. Without reserving these VA ranges, user buffer allocations
-could land on top of them → instant GPU fault.
-
-### Phase 1: P1 — TegraIface (commit `a2c290df5` → `cd0746003`)
-Implement the nvgpu/nvmap ioctl interface from scratch. ~700 lines of ctypes
-structs and ioctl calls. This replaces the desktop PCI/NVK driver path.
-
-### Phase 2: P2 — QMD Race Fix (commit `cd0746003`)
-On Tegra, the CPU can submit the next kernel before the GPU finishes reading
-the current one's metadata (QMD). Force pushbuffer-based signal release.
-
-### Phase 3: P3 — Matvec Heuristic (commit `2439279b1`)
-The heuristic optimizer didn't recognize fp16 matmul patterns (which have CAST
-operations in the computation graph). Fix: unwrap CAST/MUL chains recursively.
-This was the **7.6× speedup** — from 4.8 to 36.71 tok/s.
-
-### Phase 4: P4 — Toolchain (commits `060970219`, `c7ee61870`)
-BEAM search multiprocessing crashed in nix-develop. Fix: use fork instead of
-spawn. Also: CUDA include path for NixOS's non-standard layout.
+4. **ioctl callables via `c.py`** — uses tinygrad's existing `_IOW`/`_IOWR`
+   infrastructure (no hand-rolled ioctl encoding).
