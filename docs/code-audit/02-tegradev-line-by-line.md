@@ -1,18 +1,17 @@
 # tegradev.py — Line-by-Line Code Review
 
-Every line of `tinygrad/runtime/support/nv/tegradev.py` (292 lines) annotated.
-This is the **only new file** in the PR.
+Every line of `tinygrad/runtime/support/nv/tegradev.py` (205 lines) annotated.
+Struct/ioctl definitions live in `tinygrad/runtime/autogen/tegra_36.py` (see tegra_36 section below).
 
 ---
 
-## Lines 1-8: Imports
+## Lines 1-7: Imports
 
 ```python
 from __future__ import annotations
 import os, ctypes, contextlib, fcntl, mmap
 from dataclasses import dataclass
-from tinygrad.runtime.autogen import nv_570 as nv_gpu
-from tinygrad.runtime.support.c import _IOW, _IOWR
+from tinygrad.runtime.autogen import nv_570 as nv_gpu, tegra_36 as tegra
 from tinygrad.runtime.support.hcq import HCQBuffer, MMIOInterface, FileIOInterface
 from tinygrad.runtime.support.system import MAP_FIXED
 from tinygrad.helpers import round_up, to_mv
@@ -20,171 +19,115 @@ from tinygrad.helpers import round_up, to_mv
 
 **Why each import:**
 - `os` — `open()` for device files, `close()` for cleanup
-- `ctypes` — struct definitions for kernel ioctl data
+- `ctypes` — `sizeof()`, `addressof()` for GPU characteristics query
 - `contextlib` — `suppress()` in cleanup paths
-- `fcntl` — raw `ioctl()` call for `NVMAP_IOC_FREE` (the one ioctl that doesn't use `_IOWR`)
+- `fcntl` — raw `ioctl()` call for `_NVMAP_FREE` (the one ioctl that doesn't use a struct)
 - `mmap` — `PAGESIZE`, `PROT_*`, `MAP_SHARED` constants
 - `dataclass` — `TegraMem` metadata
 - `nv_570 as nv_gpu` — RM class constants (NV01_DEVICE_0, AMPERE_COMPUTE_B, etc.)
-- `_IOW, _IOWR` — tinygrad's ioctl callable builders from `c.py`
+- `tegra_36 as tegra` — Tegra-specific structs + ioctl callables from L4T r36 headers
 - `HCQBuffer, MMIOInterface, FileIOInterface` — HCQ buffer/MMIO types
 - `MAP_FIXED` — platform-specific mmap constant
 - `round_up, to_mv` — utility helpers
 
+**Two autogen modules — why?**
+
+| Module | Source | What tegradev.py uses it for |
+|--------|--------|------------------------------|
+| `nv_570 as nv_gpu` | open-gpu-kernel-modules (desktop RM) | Class IDs (`NV01_DEVICE_0`, `AMPERE_COMPUTE_B`), control commands (`NV2080_CTRL_CMD_*`), struct types (`NV2080_CTRL_GR_INFO`) |
+| `tegra_36 as tegra` | L4T r36 kernel headers (`nvgpu.h`, `nvmap.h`) | Tegra ioctls: nvmap create/alloc/free, nvgpu channel/AS/TSG ops, `nvgpu_gpu_characteristics` struct |
+
+**Why nv_570, not nv_580?** tinygrad defaults to `nv_570` everywhere. `nv_580`
+is only auto-selected at runtime when the desktop driver reports version >= 580
+(in `NVKIface.__init__`). Tegra uses `nvgpu.ko` (not the desktop driver), so
+the version check never runs. All RM constants tegradev.py uses (class IDs,
+control commands) are identical between nv_570 and nv_580 — verified by
+comparing every constant value in both generated files.
+
 **REVIEW NOTE:** All imports are used. No dead imports. `fcntl` is needed only
-for the `_NVMAP_FREE` ioctl (line 280) which passes the handle as an integer
+for the `_NVMAP_FREE` ioctl (line 197) which passes the handle as an integer
 value, not a struct — doesn't fit the `_IOW` pattern.
 
-**🔧 POTENTIAL IMPROVEMENT:** Could `_NVMAP_FREE` use `_IO` from `c.py` instead?
-The `_IO` function exists in `c.py` but passes `None` as struct type. Would need
-testing — `NVMAP_IOC_FREE` passes the handle as the ioctl arg (third parameter
-to `fcntl.ioctl`), not in a struct buffer. The current approach works but is the
-one place we bypass tinygrad's ioctl abstraction.
+---
+
+## Autogen: tegra_36.py (259 lines)
+
+All Tegra kernel structs and ioctl callables live in `tinygrad/runtime/autogen/tegra_36.py`,
+following tinygrad's standard `@c.record` autogen pattern (matching `nv_570.py`, `nv_580.py`).
+
+**16 `@c.record` structs** — each with `SIZE` and `Annotated[type, byte_offset]` fields:
+
+| Struct | Size | Ioctl | Purpose |
+|--------|------|-------|---------|
+| `nvgpu_gpu_characteristics` | 328B | (data) | GPU topology + capabilities |
+| `nvgpu_gpu_get_characteristics` | 16B | G:5 | GET_CHARACTERISTICS wrapper |
+| `nvgpu_alloc_as_args` | 64B | G:8 | Address space creation |
+| `nvgpu_gpu_open_tsg_args` | 24B | G:9 | Open TSG (scheduling group) |
+| `nvgpu_gpu_open_channel_args` | 4B | G:11 | Open channel |
+| `nvgpu_as_bind_channel_args` | 4B | A:1 | Bind channel to AS |
+| `nvgpu_as_alloc_space_args` | 32B | A:6 | Reserve VA range |
+| `nvgpu_as_map_buffer_ex_args` | 40B | A:7 | Map dmabuf to GPU VA |
+| `nvgpu_as_unmap_buffer_args` | 8B | A:5 | Unmap GPU VA |
+| `nvgpu_tsg_bind_channel_ex_args` | 24B | T:11 | Bind channel to TSG |
+| `nvgpu_tsg_create_subcontext_args` | 16B | T:18 | Create subcontext |
+| `nvgpu_alloc_obj_ctx_args` | 16B | H:108 | Allocate engine context |
+| `nvgpu_channel_setup_bind_args` | 104B | H:128 | Setup GPFIFO + userd + doorbell |
+| `nvgpu_channel_wdt_args` | 8B | H:119 | Watchdog timer control |
+| `nvmap_create_handle` | 8B | N:0, N:15 | CREATE / GET_FD (union) |
+| `nvmap_alloc_handle` | 20B | N:3 | ALLOC (physical backing) |
+
+**16 ioctl callables** using `_IO`, `_IOW`, `_IOWR` from `c.py`
+(e.g., `tegra.NVGPU_GPU_IOCTL_GET_CHARACTERISTICS`).
+
+**Constants:** `NVMAP_HEAP_IOVMM`, `NVMAP_HANDLE_*` cache flags,
+`NVGPU_CHANNEL_SETUP_BIND_FLAGS_*`.
+
+**Naming:** `tegra_36` = L4T r36 kernel BSP version (JetPack 6.x). Same pattern
+as `nv_570` = desktop driver version 570.x. The nvgpu/nvmap headers are pinned
+to this L4T release.
+
+**All 16 struct sizes verified at runtime** via `ctypes.sizeof()` on Orin hardware.
 
 ---
 
-## Lines 10-11: Struct Factory
+## Lines 9-10: Constants
 
 ```python
-def _ct(fields):
-  return type("_s", (ctypes.Structure,), {"_fields_": fields})
+_NVMAP_FREE = (ord('N') << 8) | 4  # _IO('N', 4): handle passed as integer, not struct
+_NVMAP_TAG = 0x0900
 ```
 
-**Why:** Creates anonymous ctypes Structure classes from field lists. Avoids
-defining 16 named classes. Every struct in this file is used exactly once by
-one ioctl callable.
-
-**Style:** Matches tinygrad convention — compact, no docstrings on internal
-helpers. The name `_ct` follows their pattern of short private helpers.
-
----
-
-## Lines 13-57: nvgpu_gpu_characteristics (BIG struct)
-
-```python
-_nvgpu_gpu_characteristics = _ct([
-  ("arch", ctypes.c_uint32), ("impl", ctypes.c_uint32), ...
-  # 60+ fields, ~230 bytes
-])
-```
-
-**Why a full struct?** The kernel's `GET_CHARACTERISTICS` ioctl writes the
-**entire** struct to userspace. If we truncated it, the kernel would write past
-our buffer boundary → memory corruption. The struct must match the kernel's
-`sizeof(struct nvgpu_gpu_characteristics)` exactly.
-
-**Fields we actually READ (7 used, rest are for layout):**
-
-| Field | Where Used | Purpose |
-|---|---|---|
-| `compute_class` | `__init__` L130 | 0xc7c0 = AMPERE_COMPUTE_B |
-| `gpfifo_class` | `__init__` L130 | 0xc76f |
-| `dma_copy_class` | `__init__` L130 | 0xc7b5 = AMPERE_DMA_COPY_B |
-| `num_gpc` | `rm_control` L218 | GPC count for topology |
-| `num_tpc_per_gpc` | `rm_control` L219 | TPC count per GPC |
-| `sm_arch_warp_count` | `rm_control` L221 | Warps per SM |
-| `sm_arch_sm_version` | `rm_control` L222 | 0x807 = SM 8.7 |
-
-**🔧 POTENTIAL IMPROVEMENT:** This struct is 57 lines and most fields exist
-only for layout correctness. Options:
-1. **Keep as-is** — correct, matches kernel header, easy to verify.
-2. **Use `ctypes.c_byte * sizeof_total`** — shorter but lose field names.
-3. **Trim to just used fields with padding** — error-prone if kernel changes.
-
-**RECOMMENDATION:** Keep as-is. The struct was verified against the L4T r36.4.4
-kernel header (`include/uapi/linux/nvgpu-ctrl.h`). A reviewer can verify any
-field against that header. Trimming risks getting offsets wrong.
-
----
-
-## Lines 58-97: Small Structs + Ioctl Callables
-
-### Structs (lines 58-88)
-
-Each struct maps to one kernel ioctl:
-
-| Struct | Size | Ioctl | Magic |
-|---|---|---|---|
-| `_nvgpu_gpu_get_characteristics` | 16B | G:5 | GET_CHARACTERISTICS wrapper |
-| `_nvmap_handle` | 8B | N:0, N:15 | CREATE / GET_FD (union) |
-| `_nvmap_alloc` | 20B | N:3 | ALLOC (physical backing) |
-| `_nvgpu_alloc_as` | 56B | G:8 | Address space creation |
-| `_nvgpu_as_bind_channel` | 4B | A:1 | Bind channel to AS |
-| `_nvgpu_as_alloc_space` | 24B | A:6 | Reserve VA range |
-| `_nvgpu_as_map_buffer_ex` | 40B | A:7 | Map dmabuf → GPU VA |
-| `_nvgpu_as_unmap_buffer` | 8B | A:5 | Unmap GPU VA |
-| `_nvgpu_open_tsg` | 24B | G:9 | Open TSG (scheduling group) |
-| `_nvgpu_tsg_bind_channel_ex` | 24B | T:11 | Bind channel to TSG |
-| `_nvgpu_tsg_create_subctx` | 16B | T:18 | Create subcontext |
-| `_nvgpu_open_channel` | 4B | G:11 | Open channel |
-| `_nvgpu_alloc_obj_ctx` | 16B | H:108 | Allocate engine context |
-| `_nvgpu_setup_bind` | 104B | H:128 | Setup GPFIFO + userd + doorbell |
-| `_nvgpu_channel_wdt` | 8B | H:119 | Watchdog timer control |
-
-**All 15 structs are used.** There are no unused structs.
-
-**REVIEW NOTE:** These are the kernel structs we actually need from the 39 ioctls
-we reverse-engineered. The other 24 ioctls (e.g., ZCULL, GET_TPC_MASKS,
-CLK_GET_RANGE, REGISTER_BUFFER, etc.) are not needed by tinygrad.
-
-### Ioctl Callables (lines 90-97)
-
-```python
-NVGPU_GET_CHARS    = _IOWR('G', 5,   _nvgpu_gpu_get_characteristics)
-NVGPU_ALLOC_AS     = _IOWR('G', 8,   _nvgpu_alloc_as)
-...
-```
-
-**Why callable ioctls?** `_IOWR('G', 5, struct)` returns a `functools.partial`
-that, when called as `NVGPU_GET_CHARS(fd, **kwargs)`, constructs the struct,
-calls `fcntl.ioctl`, and returns the struct. This is tinygrad's standard pattern
-from `c.py`.
-
-**16 ioctl callables** — matches the 15 structs plus `_NVMAP_FREE` which is
-a special case (line 97: raw ioctl number, no struct).
-
-```python
-_NVMAP_FREE = (ord('N') << 8) | 4  # _IO('N', 4): handle as integer value
-```
-
-**Why special?** `NVMAP_IOC_FREE` is `_IO('N', 4)` with direction=NONE, size=0.
-The nvmap handle is passed directly as the ioctl argument — not in a struct
-buffer. This doesn't fit `_IOW`/`_IOWR` which expect a struct.
-
----
-
-## Lines 98-103: Constants + _nvmap_buf Helper
-
-```python
-_NVMAP_HEAP_IOVMM, _NVMAP_WC, _NVMAP_CACHED, _NVMAP_TAG = (1 << 30), 1, 2, 0x0900
-```
-
-- `_NVMAP_HEAP_IOVMM` — SMMU-managed heap (the only heap type we use)
-- `_NVMAP_WC` — write-combine caching (for uncached/GPFIFO buffers)
-- `_NVMAP_CACHED` — inner-cacheable (for compute buffers; 17x faster reads)
+- `_NVMAP_FREE` — `NVMAP_IOC_FREE` computed manually. `_IO('N', 4)` with
+  direction=NONE, size=0. The nvmap handle is passed directly as the ioctl
+  argument — not in a struct buffer. This doesn't fit `_IOW`/`_IOWR` which
+  expect a struct.
 - `_NVMAP_TAG` — 0x0900 subsystem tag in bits [31:16] of alloc flags. Silences
   a kernel warning if tag is zero. Value is arbitrary (matches CUDA's usage).
 
+---
+
+## Lines 12-15: _nvmap_buf Helper
+
 ```python
 def _nvmap_buf(nvmap_fd, size, cache_flags, align=4096):
-  c = NVMAP_CREATE(nvmap_fd, size=size)
-  NVMAP_ALLOC(nvmap_fd, handle=c.handle, heap_mask=_NVMAP_HEAP_IOVMM,
-              flags=(_NVMAP_TAG << 16) | cache_flags, align=align)
-  return c.handle, NVMAP_GET_FD(nvmap_fd, handle=c.handle).size
+  c = tegra.NVMAP_IOC_CREATE(nvmap_fd, size=size)
+  tegra.NVMAP_IOC_ALLOC(nvmap_fd, handle=c.handle, heap_mask=tegra.NVMAP_HEAP_IOVMM,
+                        flags=(_NVMAP_TAG << 16) | cache_flags, align=align)
+  return c.handle, tegra.NVMAP_IOC_GET_FD(nvmap_fd, handle=c.handle).size
 ```
 
 **Three ioctls in sequence:** CREATE (handle) → ALLOC (physical pages) → GET_FD (dmabuf fd).
 
 **Return:** `(handle, dmabuf_fd)`. The `.size` field of GET_FD's return struct
-is actually the dmabuf fd — the kernel reuses the `_nvmap_handle` struct as a
-union: `size` on input becomes `fd` on output from GET_FD.
+is actually the dmabuf fd — the kernel reuses the `nvmap_create_handle` struct
+as a union: `size` on input becomes `fd` on output from GET_FD.
 
 **Why this helper?** Called 3 times: once in `alloc()`, twice in `rm_alloc()`
 (for per-channel ring + userd buffers). Avoids repeating the 3-step pipeline.
 
 ---
 
-## Lines 105-113: TegraMem Dataclass
+## Lines 17-24: TegraMem Dataclass
 
 ```python
 @dataclass(eq=False)
@@ -208,7 +151,7 @@ looked up in `rm_alloc()`.
 
 ---
 
-## Lines 115-140: TegraIface.__init__
+## Lines 26-48: TegraIface.__init__
 
 ```python
 class TegraIface:
@@ -224,17 +167,23 @@ single-device model.
     if device_id != 0: raise RuntimeError(...)
     if TegraIface._chars is None:
       if not os.path.exists("/dev/nvgpu/igpu0/ctrl"):
-        raise FileNotFoundError("/dev/nvgpu/igpu0/ctrl")  # ← makes _select_iface skip us
+        raise FileNotFoundError(...)    # makes _select_iface skip us
       TegraIface._nvmap_fd = os.open("/dev/nvmap", os.O_RDWR | os.O_SYNC)
       TegraIface._ctrl_fd = os.open("/dev/nvgpu/igpu0/ctrl", os.O_RDWR)
-      chars = _nvgpu_gpu_characteristics()
-      NVGPU_GET_CHARS(TegraIface._ctrl_fd, buf_size=ctypes.sizeof(chars),
-                      buf_addr=ctypes.addressof(chars))
+      chars = tegra.nvgpu_gpu_characteristics()
+      tegra.NVGPU_GPU_IOCTL_GET_CHARACTERISTICS(TegraIface._ctrl_fd,
+        buf_size=ctypes.sizeof(chars), buf_addr=ctypes.addressof(chars))
       TegraIface._chars = chars
 ```
 
 **Flow:** On first init, open device files + query GPU characteristics. On
 subsequent inits (second device init), reuse cached data.
+
+**`tegra.nvgpu_gpu_characteristics()`:** This 328-byte `@c.record` struct from
+`tegra_36.py` matches the kernel's `struct nvgpu_gpu_characteristics` exactly.
+The kernel writes all fields when `GET_CHARACTERISTICS` is called. Only 7 fields
+are actually read: `compute_class`, `gpfifo_class`, `dma_copy_class`, `num_gpc`,
+`num_tpc_per_gpc`, `sm_arch_warp_count`, `sm_arch_sm_version`.
 
 **`O_SYNC` on nvmap:** Ensures write ordering to nvmap device. Standard
 for memory allocator device files.
@@ -245,14 +194,13 @@ desktop — the `/dev/nvgpu/igpu0/ctrl` file doesn't exist there.
 ```python
     self.dev, self.device_id = dev, device_id
     chars = TegraIface._chars
-    self.compute_class = chars.compute_class    # 0xc7c0
-    self.gpfifo_class = chars.gpfifo_class      # 0xc76f
-    self.dma_class = chars.dma_copy_class       # 0xc7b5
+    self.compute_class, self.gpfifo_class, self.dma_class = \
+      chars.compute_class, chars.gpfifo_class, chars.dma_copy_class
     self.viddec_class = None                    # no video decoder on Tegra
     self._hcnt = 0x10000                        # synthetic handle counter
     self._as_fd, self._tsg_fd, self._subctx_veid = -1, -1, 0
-    self._ch_fds: dict[int, int] = {}           # handle → channel fd
-    self._ws_tokens: dict[int, int] = {}        # handle → work_submit_token
+    self._ch_fds: dict[int, int] = {}           # handle -> channel fd
+    self._ws_tokens: dict[int, int] = {}        # handle -> work_submit_token
     self.root, self.gpu_instance = self._nh(), 0
     self._allocs: list[TegraMem] = []
 ```
@@ -267,7 +215,7 @@ GET_WORK_SUBMIT_TOKEN)` later.
 
 ---
 
-## Lines 142-145: _nh (Handle Generator)
+## Lines 50-52: _nh (Handle Generator)
 
 ```python
   def _nh(self) -> int:
@@ -279,12 +227,12 @@ Monotonic counter. Simple, no collision risk.
 
 ---
 
-## Lines 147-196: rm_alloc (Resource Manager Translation)
+## Lines 54-110: rm_alloc (Resource Manager Translation)
 
 This is the core translation layer. Tinygrad calls `rm_alloc(parent, class, params)`
 for every RM resource. TegraIface maps each class to nvgpu equivalents:
 
-### Stub classes (line 150-152)
+### Stub classes (lines 58-60)
 
 ```python
 if clss in (nv_gpu.NV01_DEVICE_0, nv_gpu.NV20_SUBDEVICE_0, ...):
@@ -295,15 +243,15 @@ if clss in (nv_gpu.NV01_DEVICE_0, nv_gpu.NV20_SUBDEVICE_0, ...):
 client. These exist in the RM object model but have no nvgpu equivalent — the
 nvgpu driver doesn't have an object hierarchy.
 
-### NV01_MEMORY_VIRTUAL → ALLOC_AS (lines 154-158)
+### NV01_MEMORY_VIRTUAL -> tegra.NVGPU_GPU_IOCTL_ALLOC_AS (lines 62-66)
 
 ```python
 if clss == nv_gpu.NV01_MEMORY_VIRTUAL:
-  self._as_fd = NVGPU_ALLOC_AS(self._ctrl_fd, flags=2,
+  self._as_fd = tegra.NVGPU_GPU_IOCTL_ALLOC_AS(self._ctrl_fd, flags=2,
     va_range_start=(1 << 21), va_range_end=(1 << 40) - (1 << 21)).as_fd
   for wva in [0xFD00000000, 0xFE00000000]:
-    NVGPU_AS_ALLOC_SP(self._as_fd, pages=0x40000000 // mmap.PAGESIZE,
-                      page_size=mmap.PAGESIZE, flags=1, offset=wva)
+    tegra.NVGPU_AS_IOCTL_ALLOC_SPACE(self._as_fd, pages=0x40000000 // mmap.PAGESIZE,
+                                     page_size=mmap.PAGESIZE, flags=1, offset=wva)
   return handle
 ```
 
@@ -320,44 +268,44 @@ here, the GPU faults.
 unlike desktop GPUs which use 48 or 56 bits. The window addresses `0xFD/FE...`
 fit within 40 bits.
 
-### KEPLER_CHANNEL_GROUP_A → OPEN_TSG (lines 160-162)
+### KEPLER_CHANNEL_GROUP_A -> tegra.NVGPU_GPU_IOCTL_OPEN_TSG (lines 68-70)
 
 ```python
 if clss == nv_gpu.KEPLER_CHANNEL_GROUP_A:
-  self._tsg_fd = NVGPU_OPEN_TSG(self._ctrl_fd).tsg_fd
+  self._tsg_fd = tegra.NVGPU_GPU_IOCTL_OPEN_TSG(self._ctrl_fd).tsg_fd
   return handle
 ```
 
 TSG (Timeslice Group) = scheduling entity. One TSG per device.
 
-### FERMI_CONTEXT_SHARE_A → CREATE_SUBCONTEXT (lines 164-166)
+### FERMI_CONTEXT_SHARE_A -> tegra.NVGPU_TSG_IOCTL_CREATE_SUBCONTEXT (lines 72-74)
 
 ```python
 if clss == nv_gpu.FERMI_CONTEXT_SHARE_A:
-  self._subctx_veid = NVGPU_TSG_SUBCTX(self._tsg_fd, type=1,
-                                         as_fd=self._as_fd).veid
+  self._subctx_veid = tegra.NVGPU_TSG_IOCTL_CREATE_SUBCONTEXT(
+    self._tsg_fd, type=1, as_fd=self._as_fd).veid
   return handle
 ```
 
 `type=1` = ASYNC subcontext. Returns a VEID (Virtual Engine ID).
 
-### gpfifo_class → Channel Pipeline (lines 168-196)
+### gpfifo_class -> Channel Pipeline (lines 76-102)
 
 This is the most complex part — 6 ioctls in exact order:
 
 ```python
 # 1. Open channel
-ch_fd = NVGPU_OPEN_CH(self._ctrl_fd, channel_fd=-1).channel_fd
+ch_fd = tegra.NVGPU_GPU_IOCTL_OPEN_CHANNEL(self._ctrl_fd, channel_fd=-1).channel_fd
 
 # 2. Bind channel to address space
-NVGPU_AS_BIND_CH(self._as_fd, channel_fd=ch_fd)
+tegra.NVGPU_AS_IOCTL_BIND_CHANNEL(self._as_fd, channel_fd=ch_fd)
 
 # 3. Bind channel to TSG
-NVGPU_TSG_BIND_CH(self._tsg_fd, channel_fd=ch_fd,
-                  subcontext_id=self._subctx_veid)
+tegra.NVGPU_TSG_IOCTL_BIND_CHANNEL_EX(self._tsg_fd, channel_fd=ch_fd,
+                                       subcontext_id=self._subctx_veid)
 
 # 4. Disable watchdog timer
-NVGPU_CH_WDT(ch_fd, wdt_status=1)  # 1 = disable
+tegra.NVGPU_IOCTL_CHANNEL_WDT(ch_fd, wdt_status=1)  # 1 = disable
 ```
 
 **Order matters.** CUDA does it this way: AS bind before TSG bind. Reversing
@@ -365,11 +313,10 @@ causes EINVAL.
 
 ```python
 # 5. Extract params from tinygrad's gpfifo allocation
-gpfifo_entries, gpfifo_buf_handle, gpfifo_va, userd_off = ...
+gpfifo_entries, gpfifo_buf_handle, gpfifo_va, userd_off = 0x10000, 0, 0, 0
 if params is not None:
-  gpfifo_va = params.gpFifoOffset
-  gpfifo_entries = params.gpFifoEntries
-  gpfifo_buf_handle = params.hObjectBuffer
+  gpfifo_va, gpfifo_entries, gpfifo_buf_handle = \
+    params.gpFifoOffset, params.gpFifoEntries, params.hObjectBuffer
   userd_off = params.userdOffset[0]
 ```
 
@@ -385,25 +332,26 @@ gpfifo_area_mem = next((m for m in self._allocs if m.hMemory == gpfifo_buf_handl
 allocated earlier in `NVDevice.__init__`.
 
 ```python
-# 6. Create per-channel small buffers (CRITICAL — see Phase 4 learning doc)
+# 6. Create per-channel small buffers
 ring_sz = gpfifo_entries * 8
-_, ring_fd = _nvmap_buf(self._nvmap_fd, ring_sz, _NVMAP_WC)
-_, userd_fd = _nvmap_buf(self._nvmap_fd, 4096, _NVMAP_WC)
+_, ring_fd = _nvmap_buf(self._nvmap_fd, ring_sz, tegra.NVMAP_HANDLE_WRITE_COMBINE)
+_, userd_fd = _nvmap_buf(self._nvmap_fd, 4096, tegra.NVMAP_HANDLE_WRITE_COMBINE)
 
-setup = NVGPU_CH_SETUP_BIND(ch_fd,
+setup = tegra.NVGPU_IOCTL_CHANNEL_SETUP_BIND(ch_fd,
   num_gpfifo_entries=gpfifo_entries,
   gpfifo_dmabuf_fd=ring_fd,
   userd_dmabuf_fd=userd_fd,
-  flags=(1 << 3) | (1 << 1))   # USERMODE_SUPPORT | DETERMINISTIC
+  flags=tegra.NVGPU_CHANNEL_SETUP_BIND_FLAGS_USERMODE_SUPPORT
+       |tegra.NVGPU_CHANNEL_SETUP_BIND_FLAGS_DETERMINISTIC)
 ```
 
 **Why separate small buffers?** The nvgpu kernel maps the ENTIRE dmabuf into
 GPU VA space. If we pass tinygrad's 64KB gpfifo_area, the kernel maps all 64KB,
 consuming GPU VA space and causing the GR context allocation to fail (system
-freeze). Per-channel small buffers (ring: entries×8 bytes, userd: 4KB) avoid this.
+freeze). Per-channel small buffers (ring: entries x 8 bytes, userd: 4KB) avoid this.
 
-**FLAGS:** `(1 << 3) | (1 << 1)` = 0x0A = USERMODE_SUPPORT | DETERMINISTIC.
-Both are REQUIRED — kernel returns EINVAL without DETERMINISTIC when USERMODE is set.
+**FLAGS:** `USERMODE_SUPPORT | DETERMINISTIC` = 0x0A. Both are REQUIRED — kernel
+returns EINVAL without DETERMINISTIC when USERMODE is set.
 
 ```python
 # MAP_FIXED overlays — make tinygrad's cpu_view() work
@@ -421,19 +369,19 @@ MAP_FIXED replaces specific pages within that mmap with the per-channel dmabuf
 pages. Now CPU reads/writes go to the same physical pages the GPU sees.
 
 ```python
-self._ch_fds[handle] = ch_fd
-self._ws_tokens[handle] = setup.work_submit_token
+self._ch_fds[handle], self._ws_tokens[handle] = ch_fd, setup.work_submit_token
 ```
 
 Saves the channel fd and doorbell token for later use.
 
-### compute_class / dma_class → ALLOC_OBJ_CTX (lines 192-196)
+### compute_class / dma_class -> tegra.NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX (lines 104-110)
 
 ```python
 if clss in (self.compute_class, nv_gpu.AMPERE_COMPUTE_B,
             self.dma_class, nv_gpu.AMPERE_DMA_COPY_B):
   ch_fd = self._ch_fds.get(parent, -1)
-  NVGPU_CH_ALLOC_OBJ(ch_fd, class_num=<compute or dma class>)
+  obj_cls = self.compute_class if clss in (...) else self.dma_class
+  tegra.NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX(ch_fd, class_num=obj_cls)
   return handle
 ```
 
@@ -442,17 +390,17 @@ channel handle returned from the gpfifo alloc above.
 
 ---
 
-## Lines 200-247: rm_control (RM Control Translation)
+## Lines 112-155: rm_control (RM Control Translation)
 
 Maps RM control commands to Tegra equivalents or stubs:
 
-### PERF_BOOST → sysfs devfreq (lines 201-206)
+### PERF_BOOST -> sysfs devfreq (lines 113-119)
 
 ```python
 if cmd == nv_gpu.NV2080_CTRL_CMD_PERF_BOOST:
   try:
-    with open(".../max_freq") as f: mx = f.read().strip()
-    with open(".../min_freq", "w") as f: f.write(mx)
+    with open("/sys/class/devfreq/17000000.gpu/max_freq") as f: mx = f.read().strip()
+    with open("/sys/class/devfreq/17000000.gpu/min_freq", "w") as f: f.write(mx)
   except OSError: pass
   return params
 ```
@@ -460,25 +408,25 @@ if cmd == nv_gpu.NV2080_CTRL_CMD_PERF_BOOST:
 Sets GPU to max frequency via sysfs. `try/except` because sysfs may not be
 writable (permissions). Best-effort.
 
-### GET_WORK_SUBMIT_TOKEN → cached token (lines 208-210)
+### GET_WORK_SUBMIT_TOKEN -> cached token (lines 121-123)
 
 ```python
 if cmd == nv_gpu.NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN:
-  params.workSubmitToken = self._ws_tokens.get(obj, 0)
+  if params is not None: params.workSubmitToken = self._ws_tokens.get(obj, 0)
   return params
 ```
 
 Returns the doorbell token from SETUP_BIND (saved earlier).
 
-### GR_GET_INFO → characteristics fields (lines 212-226)
+### GR_GET_INFO -> characteristics fields (lines 125-138)
 
 ```python
 info_map = {
-  NV2080_CTRL_GR_INFO_INDEX_LITTER_NUM_GPCS: chars.num_gpc,
-  NV2080_CTRL_GR_INFO_INDEX_LITTER_NUM_TPC_PER_GPC: chars.num_tpc_per_gpc,
-  NV2080_CTRL_GR_INFO_INDEX_LITTER_NUM_SM_PER_TPC: 2,   # hardcoded
-  NV2080_CTRL_GR_INFO_INDEX_MAX_WARPS_PER_SM: chars.sm_arch_warp_count,
-  NV2080_CTRL_GR_INFO_INDEX_SM_VERSION: chars.sm_arch_sm_version,
+  nv_gpu.NV2080_CTRL_GR_INFO_INDEX_LITTER_NUM_GPCS: chars.num_gpc,
+  nv_gpu.NV2080_CTRL_GR_INFO_INDEX_LITTER_NUM_TPC_PER_GPC: chars.num_tpc_per_gpc,
+  nv_gpu.NV2080_CTRL_GR_INFO_INDEX_LITTER_NUM_SM_PER_TPC: 2,
+  nv_gpu.NV2080_CTRL_GR_INFO_INDEX_MAX_WARPS_PER_SM: chars.sm_arch_warp_count,
+  nv_gpu.NV2080_CTRL_GR_INFO_INDEX_SM_VERSION: chars.sm_arch_sm_version,
 }
 ```
 
@@ -487,10 +435,7 @@ Translates GR topology queries to values from GET_CHARACTERISTICS.
 **`NUM_SM_PER_TPC: 2`** — hardcoded. ga10b has 2 SMs per TPC (verified from
 hardware). This isn't in the characteristics struct.
 
-**🔧 NOTE:** If this ever needs to support a different Tegra GPU (e.g., Thor),
-this value would need to change. For Orin-only, it's correct.
-
-### GPU_GET_CLASSLIST → known classes (lines 228-235)
+### GPU_GET_CLASSLIST -> known classes (lines 140-147)
 
 ```python
 known = [self.compute_class, self.gpfifo_class, self.dma_class, nv_gpu.TURING_USERMODE_A]
@@ -499,7 +444,7 @@ known = [self.compute_class, self.gpfifo_class, self.dma_class, nv_gpu.TURING_US
 Returns the 4 classes we support. `TURING_USERMODE_A` enables tinygrad's
 usermode submit detection.
 
-### GPU_GET_GID_INFO → synthetic GID (lines 237-241)
+### GPU_GET_GID_INFO -> synthetic GID (lines 149-153)
 
 ```python
 params.length = 16
@@ -509,11 +454,7 @@ for i in range(16): params.data[i] = (0x4A + i) & 0xFF
 Returns a synthetic 16-byte GPU ID. Tinygrad uses this for peer identification.
 The bytes 0x4A..0x59 are arbitrary but deterministic.
 
-**🔧 POTENTIAL IMPROVEMENT:** Could return a real identifier (e.g., hash of
-chipname from characteristics). Low priority — only matters for multi-GPU
-which Tegra doesn't have.
-
-### Implicit stubs (line 247)
+### Implicit stubs (line 155)
 
 ```python
 return params   # everything else: no-op
@@ -527,7 +468,7 @@ return params unchanged. This is correct because:
 
 ---
 
-## Lines 249-252: setup_usermode
+## Lines 157-159: setup_usermode
 
 ```python
 def setup_usermode(self):
@@ -545,7 +486,7 @@ as `NVDevice.gpu_mmio` and indexed as `gpu_mmio[0x90 // 4]` for doorbell writes.
 
 ---
 
-## Lines 254-255: setup_vm / setup_gpfifo_vm (No-ops)
+## Lines 161-162: setup_vm / setup_gpfifo_vm (No-ops)
 
 ```python
 def setup_vm(self, vaspace): pass
@@ -558,16 +499,16 @@ set up in `rm_alloc(NV01_MEMORY_VIRTUAL)`.
 
 ---
 
-## Lines 257-272: alloc (Memory Allocation)
+## Lines 164-184: alloc (Memory Allocation)
 
 ```python
 def alloc(self, size:int, host=False, uncached=False, cpu_access=False, **kwargs) -> HCQBuffer:
   alloc_align = mmap.PAGESIZE if (uncached or host) else ((2 << 20) if size >= (8 << 20) else mmap.PAGESIZE)
   size = round_up(size, alloc_align)
-  cache = _NVMAP_WC if (uncached or host) else _NVMAP_CACHED
+  cache = tegra.NVMAP_HANDLE_WRITE_COMBINE if (uncached or host) else tegra.NVMAP_HANDLE_INNER_CACHEABLE
 ```
 
-**Alignment logic:** Small buffers get 4KB alignment. Large buffers (≥8MB) get
+**Alignment logic:** Small buffers get 4KB alignment. Large buffers (>=8MB) get
 2MB alignment for huge page mapping. Write-combine for uncached/host buffers,
 inner-cacheable for compute buffers.
 
@@ -580,8 +521,8 @@ coherence on Orin means no explicit cache flushes needed.
 
   gpu_va = 0
   if self._as_fd >= 0:
-    gpu_va = NVGPU_AS_MAP_BUF(self._as_fd, compr_kind=-1,
-                               dmabuf_fd=dmabuf_fd, page_size=mmap.PAGESIZE).offset
+    gpu_va = tegra.NVGPU_AS_IOCTL_MAP_BUFFER_EX(self._as_fd, compr_kind=-1,
+               dmabuf_fd=dmabuf_fd, page_size=mmap.PAGESIZE).offset
 ```
 
 **GPU mapping:** Maps the dmabuf into the GPU's address space. `compr_kind=-1`
@@ -597,11 +538,7 @@ coherence on Orin means no explicit cache flushes needed.
 
 **CPU mapping strategy:** Try MAP_FIXED at the GPU VA first (so CPU VA = GPU VA,
 simplifying debugging). If that fails (address already taken), fall back to
-kernel-chosen address.
-
-**Why try MAP_FIXED?** Tinygrad's PCIIface does the same thing — it tries to
-make CPU and GPU addresses match. This isn't required for correctness but helps
-with debugging and profiling.
+kernel-chosen address. Matches PCIIface pattern.
 
 ```python
   meta = TegraMem(handle=handle, dmabuf_fd=dmabuf_fd, gpu_va=gpu_va, size=size,
@@ -616,13 +553,13 @@ found later by `rm_alloc` when setting up channels.
 
 ---
 
-## Lines 274-285: free (Memory Cleanup)
+## Lines 186-197: free (Memory Cleanup)
 
 ```python
 def free(self, mem:HCQBuffer):
   meta = mem.meta
   if meta.gpu_va and self._as_fd >= 0:
-    with contextlib.suppress(OSError): NVGPU_AS_UNMAP_BUF(...)
+    with contextlib.suppress(OSError): tegra.NVGPU_AS_IOCTL_UNMAP_BUFFER(...)
   if meta.cpu_addr:
     with contextlib.suppress(Exception): FileIOInterface.munmap(...)
   if meta.dmabuf_fd >= 0:
@@ -633,18 +570,18 @@ def free(self, mem:HCQBuffer):
   if meta in self._allocs: self._allocs.remove(meta)
 ```
 
-**Cleanup order:** GPU unmap → CPU unmap → close dmabuf fd → free nvmap handle.
+**Cleanup order:** GPU unmap -> CPU unmap -> close dmabuf fd -> free nvmap handle.
 Reverse of allocation order.
 
 **`suppress(OSError)`:** During shutdown, resources may already be cleaned up
 by the kernel. Suppressing errors prevents crash-on-exit.
 
-**Handle sign conversion (line 280):** nvmap handles can have bit 31 set (e.g.,
-`0x80000d4c`). Python's `fcntl.ioctl` expects a signed int. Convert u32→s32.
+**Handle sign conversion (line 196):** nvmap handles can have bit 31 set (e.g.,
+`0x80000d4c`). Python's `fcntl.ioctl` expects a signed int. Convert u32 to s32.
 
 ---
 
-## Lines 287-288: map / sleep (No-ops)
+## Lines 199-200: map / sleep (No-ops)
 
 ```python
 def map(self, mem:HCQBuffer): pass    # peer mapping — single GPU, no-op
@@ -656,7 +593,7 @@ def sleep(self, tm:int): pass          # signal polling sleep — no-op
 
 ---
 
-## Lines 290-292: device_fini (Shutdown)
+## Lines 202-205: device_fini (Shutdown)
 
 ```python
 def device_fini(self):
@@ -668,7 +605,6 @@ def device_fini(self):
 Closes device file descriptors and resets class state. Called during
 `HCQCompiled.finalize()`.
 
-**🔧 POTENTIAL IMPROVEMENT:** Doesn't close channel fds, TSG fd, or AS fd.
-These are leaked to the kernel on process exit (which cleans them up). For
-clean shutdown, could iterate `self._ch_fds` and close them. Low priority —
-process exit cleanup is sufficient.
+**Note:** Doesn't close channel fds, TSG fd, or AS fd. These are leaked to the
+kernel on process exit (which cleans them up). For clean shutdown, could iterate
+`self._ch_fds` and close them. Low priority — process exit cleanup is sufficient.

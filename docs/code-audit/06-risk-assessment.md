@@ -62,15 +62,14 @@ API between them:
 TegraIface translates RM-style calls to nvgpu ioctls, bridging the gap at the
 thinnest possible layer.
 
-### 5. "292 Lines Is Big for a New File"
+### 5. "205 Lines Is Big for a New File"
 
 **Objection:** "Can you make this smaller?"
 
-**Response:** See [04-minimization-notes.md](04-minimization-notes.md). The
-largest block is the `_nvgpu_gpu_characteristics` struct (45 lines) which must
-match the kernel's struct layout exactly. All 15 ioctl structs are used. All
-`rm_alloc` / `rm_control` handlers are exercised. The file is 250 token-counted
-lines by `sz.py` metrics.
+**Response:** See [04-minimization-notes.md](04-minimization-notes.md). After the
+autogen refactoring, tegradev.py is 205 lines (168 token-counted). All struct
+definitions moved to `tegra_36.py` (259 lines, excluded from sz.py by
+convention). All `rm_alloc` / `rm_control` handlers are exercised. No dead code.
 
 For comparison, the equivalent code in NVKIface + NVDev is ~600 lines across
 two files. TegraIface is significantly smaller because nvgpu's API is simpler.
@@ -140,25 +139,26 @@ the submission blocks waiting for the GPU to consume entries — correct behavio
 | Matches tinygrad code style | ✅ | 2-space indent, compact, same patterns |
 | Every line has a purpose | ✅ | See line-by-line audit |
 | No copy-paste from RM code | ✅ | Clean nvgpu implementation |
-| No hardcoded magic numbers without context | ✅ | All constants defined or inherited |
+| No hardcoded magic numbers without context | ✅ | All constants defined or in tegra_36.py |
 | No error silencing (except cleanup) | ✅ | `suppress()` only in `free()` |
 | No security issues | ✅ | Standard `fcntl.ioctl`, no user input injection |
+| Autogen follows `@c.record` pattern | ✅ | tegra_36.py matches nv_570.py/nv_580.py style |
 
 ---
 
 ## Diff Quality Summary
 
 **Strengths:**
-- Clean separation: 1 new file + minimal hooks in existing file
+- Clean separation: 3 new files (tegradev.py + tegra_36.py + __init__.py case) + minimal hooks in ops_nv.py
 - All changes are backward-compatible (guarded by `is_tegra()`)
 - Passes all linters with zero warnings
-- Well under line count budget
-- Follows established tinygrad patterns exactly
+- Well under line count budget (168 token-counted lines, autogen excluded)
+- Follows established tinygrad patterns exactly (`@c.record` autogen, duck-typed iface)
+- `nv_570` import is correct — matches tinygrad default, all RM constants identical in nv_580
 
 **Weaknesses (minor):**
 - No automated test coverage in CI (hardware-dependent)
 - `_tegra_signal` is class-level state (simple but impure)
-- `_nvgpu_gpu_characteristics` is verbose (but correct)
 - `device_fini` doesn't close all fds (relies on OS cleanup)
 
 **PR Readiness:** Ready for review after:

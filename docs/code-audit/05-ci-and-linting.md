@@ -38,11 +38,10 @@ pylint checks only indentation (2-space) and trailing whitespace.
 nix-shell -p 'python312.withPackages (p: [p.tabulate])' --run "python sz.py"
 ```
 
-**Result:** Total = 21,635 tokens (budget = 24,000). Headroom = 2,365.
-tegradev.py contributes 250 token-counted lines.
-
-For reference, upstream master is at ~21,880 tokens, so our branch is actually
-lighter due to merge base differences.
+**Result:** Total = 21,553 tokens (budget = 24,000). Headroom = 2,447.
+tegradev.py contributes 168 token-counted lines. `tegra_36.py` (259 lines) is
+excluded from sz.py counts — autogen files are not counted by convention,
+matching `nv_570.py`/`nv_580.py`.
 
 ---
 
@@ -171,7 +170,7 @@ runner or manual testing on hardware.
 
 - [x] `ruff check` passes
 - [x] `pylint` passes (10.00/10)
-- [x] `sz.py` under budget (21,635 < 24,000)
+- [x] `sz.py` under budget (21,553 < 24,000)
 - [x] `mypy` passes (0 issues on both files)
 - [x] No unused imports
 - [x] No dead code

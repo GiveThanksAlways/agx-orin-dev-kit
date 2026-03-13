@@ -7,15 +7,18 @@
 ## Summary
 
 This change adds **Jetson Orin iGPU support** to tinygrad's existing NV backend.
-Two files are touched:
+Three files are touched:
 
 | File | Lines | What It Does |
 |---|---|---|
-| `tinygrad/runtime/support/nv/tegradev.py` | +292 (new file) | TegraIface: nvgpu/nvmap ioctl backend |
+| `tinygrad/runtime/autogen/tegra_36.py` | +259 (new, autogen) | `@c.record` structs + ioctl callables from L4T r36 headers |
+| `tinygrad/runtime/support/nv/tegradev.py` | +205 (new) | TegraIface: nvgpu/nvmap ioctl backend |
+| `tinygrad/runtime/autogen/__init__.py` | +10 | `tegra_36` case (L4T source URL + preprocess) |
 | `tinygrad/runtime/ops_nv.py` | +19 / -8 (net +11) | Integration hooks (6 `is_tegra()` guards + import) |
 
-**Total token-counted lines:** 250 (tegradev.py) out of 21,635 total repo.
-Under the 24,000 CI budget with 2,365 lines of headroom.
+**Token-counted lines (sz.py):** 168 (tegradev.py) out of 21,553 total repo.
+Autogen files (tegra_36.py) are excluded from sz.py counts, matching tinygrad convention.
+Under the 24,000 CI budget with 2,447 lines of headroom.
 
 ## What It Does
 
@@ -40,10 +43,12 @@ tinygrad HCQ (unchanged)
 
 | Check | Status | Notes |
 |---|---|---|
-| `ruff check` | ✅ PASS | All rules pass |
+| `ruff check` | ✅ PASS | All rules pass (tegradev.py + tegra_36.py) |
 | `pylint --indent/whitespace` | ✅ PASS | 10.00/10 |
 | `mypy` | ✅ PASS | 0 issues on both files |
-| `sz.py` (line count) | ✅ 21,635 < 24,000 | 250 token-counted lines added |
+| `sz.py` (line count) | ✅ 21,553 < 24,000 | 168 token-counted lines (tegradev.py); tegra_36.py excluded as autogen |
+| Struct sizes (runtime) | ✅ PASS | All 16 structs verified via `ctypes.sizeof()` |
+| Hardware smoke test | ✅ PASS | `Tensor([1,2,3]) + Tensor([4,5,6]) = [5,7,9]` on Orin |
 | `MOCKGPU=1` CI tests | ✅ no impact | TegraIface skipped (no `/dev/nvgpu`) |
 
 ## Reading Order
@@ -54,6 +59,7 @@ tinygrad HCQ (unchanged)
 4. **[04-minimization-notes.md](04-minimization-notes.md)** — What can be deleted/trimmed.
 5. **[05-ci-and-linting.md](05-ci-and-linting.md)** — How to run their linter, tests, and CI.
 6. **[06-risk-assessment.md](06-risk-assessment.md)** — Anti-slop checks, risk areas, reviewer concerns.
+7. **[PR-handmade-only.md](PR-handmade-only.md)** — Handmade notes (NO AI in this file, all handmade)
 
 ## Three Old Commits Check
 
@@ -82,5 +88,8 @@ Nothing was lost in the refactor.
    On Orin, TegraIface's `__init__` finds `/dev/nvgpu/igpu0/ctrl` and succeeds.
    Can also force with `NV_IFACE=Tegra`.
 
-4. **ioctl callables via `c.py`** — uses tinygrad's existing `_IOW`/`_IOWR`
-   infrastructure (no hand-rolled ioctl encoding).
+4. **Autogen structs via `@c.record`** — `tegra_36.py` uses tinygrad's standard
+   autogen pattern (`@c.record` decorator + `Annotated[type, offset]`), matching
+   `nv_570.py`/`nv_580.py`. Ioctl callables use `_IOW`/`_IOWR` from `c.py`.
+   Named `tegra_36` because the nvgpu/nvmap headers are pinned to **L4T r36**
+   (the kernel BSP version), just like `nv_570` is pinned to driver version 570.x.
