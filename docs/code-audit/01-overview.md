@@ -1,95 +1,131 @@
-# Code Audit: Tegra NV Backend for Tinygrad Upstream PR
+# How We Got Tegra Running in Tinygrad
 
-**Branch:** `planet-nix-tinygrad` (squashed from `refactor-2`)
-**Merge base:** `16ae96fa58` (tinygrad upstream)
-**Date:** 2026-03-12
+**Branch:** `PR-one-dot` at `95cdadaeb`
+**Base:** `upstream/master` at `c1183b887`
 
-## Summary
+---
 
-This change adds **Jetson Orin iGPU support** to tinygrad's existing NV backend.
-Three files are touched:
+## The Problem
 
-| File | Lines | What It Does |
-|---|---|---|
-| `tinygrad/runtime/autogen/tegra_36.py` | +259 (new, autogen) | `@c.record` structs + ioctl callables from L4T r36 headers |
-| `tinygrad/runtime/support/nv/tegradev.py` | +205 (new) | TegraIface: nvgpu/nvmap ioctl backend |
-| `tinygrad/runtime/autogen/__init__.py` | +10 | `tegra_36` case (L4T source URL + preprocess) |
-| `tinygrad/runtime/ops_nv.py` | +19 / -8 (net +11) | Integration hooks (6 `is_tegra()` guards + import) |
+Tinygrad's NV backend has two interfaces for talking to NVIDIA GPUs:
+- **NVKIface** — talks to the RM (Resource Manager) kernel driver via `/dev/nvidiactl`
+- **PCIIface** — talks to PCI BARs directly via `/dev/nvidia0`
 
-**Token-counted lines (sz.py):** 168 (tegradev.py) out of 21,553 total repo.
-Autogen files (tegra_36.py) are excluded from sz.py counts, matching tinygrad convention.
-Under the 24,000 CI budget with 2,447 lines of headroom.
+Both assume the GPU is a discrete PCIe card managed by `nvidia.ko`. On the Jetson Orin, the GPU is an integrated part of the SoC (ga10b, Ampere SM 8.7) managed by completely different kernel drivers: `nvgpu.ko` for GPU control and `nvmap.ko` for memory allocation. Different device files, different ioctls, different object model. Neither existing interface can initialize.
 
-## What It Does
+The rest of the NV backend — QMD construction, GPFIFO command submission, HCQ graph replay, shader compilation — is GPU-generation-specific, not driver-specific. It all works fine on Orin's Ampere cores once you can actually allocate memory and set up channels. The gap is purely at the kernel interface layer.
 
-On desktop, tinygrad talks to NVIDIA GPUs via either:
-- **NVKIface** — NVIDIA kernel driver RM ioctls (`/dev/nvidiactl`)
-- **PCIIface** — bare-metal PCI BAR access (`/dev/nvidia0`)
+## The Solution
 
-Neither works on Jetson Orin because the iGPU uses a different kernel driver
-(`nvgpu.ko` + `nvmap.ko`). **TegraIface** translates tinygrad's RM-style API
-into nvgpu/nvmap equivalents so the rest of the NV backend (queues, shaders, QMD)
-works unchanged.
+Add a third interface, `TegraIface`, that translates tinygrad's RM-style API calls into nvgpu/nvmap equivalents. Put it in `tinygrad/runtime/support/nv/tegradev.py`, matching the existing `nvdev.py` pattern. The selection logic in `ops_nv.py` tries `TegraIface` → `NVKIface` → `PCIIface` in order; on a Jetson, TegraIface succeeds (finds `/dev/nvgpu/igpu0/ctrl`), on desktop it fails instantly and falls through.
+
+## Background: How the Desktop NV Backend Works
+
+Tinygrad's NV backend uses NVIDIA's RM object model. `NVDevice.__init__` creates a tree of objects:
 
 ```
-tinygrad HCQ (unchanged)
-    │
-    ├── NVKIface  ← desktop: /dev/nvidiactl (RM ioctls)
-    ├── PCIIface  ← desktop: PCI BAR0/BAR1 (bare metal)
-    └── TegraIface ← NEW: /dev/nvgpu/igpu0/ctrl + /dev/nvmap
+root (NV01_ROOT_CLIENT)
+  └── device (NV01_DEVICE_0)
+        ├── subdevice (NV20_SUBDEVICE_0) — for control commands
+        ├── virtmem (NV01_MEMORY_VIRTUAL) — virtual address space
+        ├── vaspace (FERMI_VASPACE_A) — page tables
+        └── channel_group (KEPLER_CHANNEL_GROUP_A)
+              ├── ctxshare (FERMI_CONTEXT_SHARE_A)
+              ├── compute_gpfifo (AMPERE_CHANNEL_GPFIFO_A)
+              │     └── compute_obj (AMPERE_COMPUTE_B)
+              └── dma_gpfifo (AMPERE_CHANNEL_GPFIFO_A)
+                    └── dma_obj (AMPERE_DMA_COPY_B)
 ```
 
-## CI / Linter Status
+Each `rm_alloc(parent, class, params)` returns an integer handle. `rm_control(handle, cmd, params)` sends control commands. On desktop, these map 1:1 to RM ioctls. On Tegra, TegraIface intercepts every `rm_alloc` and `rm_control` call and translates it to the nvgpu equivalent (or returns a synthetic handle for RM concepts that don't exist in nvgpu).
 
-| Check | Status | Notes |
-|---|---|---|
-| `ruff check` | ✅ PASS | All rules pass (tegradev.py + tegra_36.py) |
-| `pylint --indent/whitespace` | ✅ PASS | 10.00/10 |
-| `mypy` | ✅ PASS | 0 issues on both files |
-| `sz.py` (line count) | ✅ 21,553 < 24,000 | 168 token-counted lines (tegradev.py); tegra_36.py excluded as autogen |
-| Struct sizes (runtime) | ✅ PASS | All 16 structs verified via `ctypes.sizeof()` |
-| Hardware smoke test | ✅ PASS | `Tensor([1,2,3]) + Tensor([4,5,6]) = [5,7,9]` on Orin |
-| `MOCKGPU=1` CI tests | ✅ no impact | TegraIface skipped (no `/dev/nvgpu`) |
+## Background: How nvgpu Differs from RM
+
+RM is a monolithic object manager — everything goes through `NV_ESC_RM_ALLOC` and `NV_ESC_RM_CONTROL` on a single fd. nvgpu exposes separate device files with specialized ioctls:
+
+| Concept | RM (desktop) | nvgpu (Tegra) |
+|---------|-------------|---------------|
+| Control | `/dev/nvidiactl` → `NV_ESC_RM_ALLOC` | `/dev/nvgpu/igpu0/ctrl` → `ALLOC_AS`, `OPEN_TSG`, `OPEN_CHANNEL` |
+| Memory | nvidia-uvm.ko or RM alloc | `/dev/nvmap` → `CREATE` → `ALLOC` → `GET_FD` → mmap |
+| Address space | RM handle | AS fd from `ALLOC_AS` |
+| Channel group | RM handle (TSG) | TSG fd from `OPEN_TSG` |
+| Channel | RM handle | Channel fd from `OPEN_CHANNEL`, then `SETUP_BIND` |
+| Engine binding | RM alloc of compute/DMA class | `ALLOC_OBJ_CTX` on channel fd |
+| GPU VA mapping | RM `MAP_MEMORY` | `MAP_BUFFER_EX` on AS fd |
+| Doorbell | PCI BAR MMIO at BAR0 + offset | mmap ctrl fd → write `work_submit_token` to offset 0x90 |
+
+nvgpu uses 5 ioctl magic bytes — `'G'` (ctrl), `'A'` (address space), `'T'` (TSG), `'H'` (channel), `'N'` (nvmap) — each on its own fd.
+
+## The Three Bugs
+
+### 1. GPFIFO Buffer Sizing
+
+Desktop allocates a single 3MB `gpfifo_area` buffer and puts both channels' rings + USERD pages inside it at different offsets. nvgpu's `SETUP_BIND` maps the **entire** dmabuf into the channel's internal GPU VA. With 3MB, this consumed enough channel VA that the GR context allocation (`ALLOC_OBJ_CTX`) had no room → kernel WARNING → CE halt → system freeze.
+
+Fix: allocate 64KB for `gpfifo_area` (just enough for the CPU-side view), then create per-channel small nvmap dmabufs for the ring (entries × 8 bytes) and USERD (4KB). `MAP_FIXED` overlays them at the correct offsets within the gpfifo_area's CPU mmap. nvgpu sees small dmabufs, tinygrad sees the same contiguous layout it expects.
+
+### 2. CWD Race (QMD Signal Path)
+
+On desktop, signals can be embedded in the QMD as "release semaphores" — the GPU's CWD (Compute Work Distributor) writes the signal value after the kernel completes. In graph replay, `HCQGraph._apply_var_vals` patches the release payload in the QMD before each submission, then writes the doorbell.
+
+On desktop, the doorbell goes through PCIe BAR0 (~1-2µs round-trip), giving the CWD time to finish processing the previous submission's QMD releases. On Tegra, the MMIO doorbell is nanosecond-latency (SoC fabric, no PCIe), so the GPU can start reading the next QMD before the CWD finishes the previous release — a TOCTOU race on the payload field. Observed as `val=198 instead of 200` in test_exec_2_kernels_100_times.
+
+Fix: `_tegra_signal = True` forces the signal through the GPFIFO pushbuffer path (`NVC56F_SEM_ADDR_LO` + `SEM_EXECUTE`), which serializes correctly via the Host. The `dependent_qmd0` kernel chaining that makes graph replay fast is completely unaffected — only the final timeline signal per graph execution changes path.
+
+### 3. 40-bit VA Windows
+
+Desktop GPUs have 48-bit GPU virtual address spaces. Tinygrad places shared-memory and local-memory windows at `0x729400000000` / `0x729300000000`. Orin has a 40-bit GPU VA space (1TB), so those addresses are out of range.
+
+Fix: use `0xFE00000000` / `0xFD00000000` — near the top of 40-bit range, above normal allocations.
+
+## What Changed (Files)
+
+| File | Lines | What |
+|------|-------|------|
+| `tinygrad/runtime/support/nv/tegradev.py` | +225 (new) | TegraIface: rm_alloc, rm_control, alloc, free, device_fini |
+| `tinygrad/runtime/autogen/tegra_36.py` | +259 (new, autogen) | @c.record structs + ioctl callables from L4T r36.4.4 headers |
+| `tinygrad/runtime/autogen/__init__.py` | +10 | Autogen recipe: L4T source URL + tarball extraction |
+| `tinygrad/runtime/ops_nv.py` | +18/−8 (net +10) | TegraIface in _select_iface, signal guard, VA windows, gpfifo sizing |
+
+Total counted lines (sz.py): ~170 new. Autogen excluded by convention. Under the 24,000 CI budget with 2,400+ lines of headroom.
+
+## Development History
+
+### Phase 1 — Reverse-Engineering the ioctl Interface
+
+No public documentation exists for driving ga10b compute from userspace without CUDA. Starting from zero:
+
+1. Downloaded L4T r36.4.4 BSP source (`public_sources.tbz2`)
+2. Read kernel source for nvgpu and nvmap to understand the ioctl interface
+3. Identified 4 UAPI headers: `nvgpu.h`, `nvgpu-ctrl.h`, `nvgpu-as.h`, `nvmap.h`
+4. Decoded ioctl magic bytes by reading the kernel's `_IOC` encoding — strace only shows raw 32-bit ioctl numbers, not the decomposed magic/nr/dir/size
+5. Wrote standalone Python tests calling each ioctl in isolation
+6. Discovered the channel pipeline: ALLOC_AS → OPEN_TSG → CREATE_SUBCONTEXT → OPEN_CHANNEL → AS_BIND → TSG_BIND → WDT → SETUP_BIND → ALLOC_OBJ_CTX
+
+### Phase 2 — Memory Coherence
+
+1. Proved CPU↔GPU memory coherence via dual-mmap test (write from CPU at ptr A, read from CPU at ptr B backed by the same physical page)
+2. Discovered `NVMAP_HANDLE_INNER_CACHEABLE` is 17× faster than `WRITE_COMBINE` for CPU-read buffers — ARM IO coherency on Orin (AMBA CHI) lets the GPU snoop the CPU L2 cache
+3. Built the `_nvmap_buf()` helper: CREATE → ALLOC → GET_FD pipeline
+
+### Phase 3 — Command Submission
+
+1. Mapped USERD and GPFIFO ring to CPU via dmabuf mmap
+2. Discovered doorbell: write `work_submit_token` to offset 0x90 in the ctrl fd's mmap
+3. Built push buffer + QMD V03, dispatched a compute kernel from userspace
+4. Confirmed execution by polling a semaphore release from CPU
+
+### Phase 4 — TegraIface Integration
+
+1. Mapped every RM class to its nvgpu equivalent
+2. Found and root-caused the GPFIFO buffer sizing bug (kernel source audit of `nvgpu_gmmu_map()`)
+3. Implemented the MAP_FIXED overlay technique
+4. Discovered the CWD race, confirmed with timing instrumentation, implemented GPFIFO signal path
+5. Set 40-bit VA windows
 
 ## Reading Order
 
-1. **[01-overview.md](01-overview.md)** — This file. Context + reading guide.
-2. **[02-tegradev-line-by-line.md](02-tegradev-line-by-line.md)** — Every line of tegradev.py annotated.
-3. **[03-ops-nv-changes.md](03-ops-nv-changes.md)** — Every ops_nv.py change explained.
-4. **[04-minimization-notes.md](04-minimization-notes.md)** — What can be deleted/trimmed.
-5. **[05-ci-and-linting.md](05-ci-and-linting.md)** — How to run their linter, tests, and CI.
-6. **[06-risk-assessment.md](06-risk-assessment.md)** — Anti-slop checks, risk areas, reviewer concerns.
-7. **[PR-handmade-only.md](PR-handmade-only.md)** — Handmade notes (NO AI in this file, all handmade)
-
-## Three Old Commits Check
-
-You asked about commits `3c1fcf134`, `8b367fd0c`, `18864c791`. All features
-are present in `planet-nix-tinygrad`:
-
-| Old Commit | Feature | Present in planet-nix-tinygrad? |
-|---|---|---|
-| `3c1fcf134` | Initial TegraIface (inline in ops_nv.py) | ✅ Refactored to tegradev.py |
-| `8b367fd0c` | Per-channel small buffers (SETUP_BIND fix) | ✅ tegradev.py lines 165-185 |
-| `18864c791` | `_tegra_signal` + `_NVMAP_TAG` | ✅ ops_nv.py:131,164,636 + tegradev.py:98 |
-
-Nothing was lost in the refactor.
-
-## Key Architecture
-
-1. **Separate file** (`tegradev.py`) — matches `nvdev.py` pattern. Keeps the
-   ops_nv.py diff to 11 net lines.
-
-2. **Duck-typed interface** — no abstract base class. TegraIface provides the
-   same methods as NVKIface/PCIIface: `rm_alloc`, `rm_control`, `alloc`, `free`,
-   `map`, `setup_usermode`, `setup_vm`, `setup_gpfifo_vm`, `sleep`, `device_fini`.
-
-3. **`_select_iface` ordering** — `select_first_inited` tries each in order.
-   On desktop, NVKIface/PCIIface succeed first and TegraIface is never reached.
-   On Orin, TegraIface's `__init__` finds `/dev/nvgpu/igpu0/ctrl` and succeeds.
-   Can also force with `NV_IFACE=Tegra`.
-
-4. **Autogen structs via `@c.record`** — `tegra_36.py` uses tinygrad's standard
-   autogen pattern (`@c.record` decorator + `Annotated[type, offset]`), matching
-   `nv_570.py`/`nv_580.py`. Ioctl callables use `_IOW`/`_IOWR` from `c.py`.
-   Named `tegra_36` because the nvgpu/nvmap headers are pinned to **L4T r36**
-   (the kernel BSP version), just like `nv_570` is pinned to driver version 570.x.
+1. **01-overview.md** — this file
+2. **02-full-audit-line-by-line.md** — every line of every changed file, annotated
+3. **03-PR-extra-notes.md** — PR description, test results, reviewer concerns, risk assessment
+4. **PR-handmade-only.md** — handwritten development notes
