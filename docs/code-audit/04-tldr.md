@@ -1,0 +1,42 @@
+# TL;DR — Tegra (Jetson Orin) Support for tinygrad NV Backend
+
+## Summary
+
+- Adds `TegraIface` — thin ioctl adapter so `NV=1` works on Jetson Orin (ga10b, SM 8.7)
+- Translates tinygrad's RM-style API to `nvgpu.ko` + `nvmap.ko` ioctls (the kernel drivers on Jetson)
+- Compute pipeline untouched — same QMD, GPFIFO submission, HCQ graph replay, shader compilation
+- On desktop, `TegraIface` never activates — `os.path.exists("/dev/nvgpu/igpu0/ctrl")` fails, falls through
+
+## Changed Files
+
+| File | Delta | What |
+|------|-------|------|
+| `tinygrad/runtime/support/nv/tegradev.py` | **+225 new** (181 counted) | `TegraIface` — nvgpu/nvmap ioctl adapter |
+| `tinygrad/runtime/autogen/tegra_36.py` | **+259 new** (autogen, excluded from sz.py) | Generated structs from L4T r36.4.4 UAPI headers |
+| `tinygrad/runtime/autogen/__init__.py` | **+10** | Autogen recipe for the above |
+| `tinygrad/runtime/ops_nv.py` | **+17/−8** (net +9) | Interface selection, VA windows, gpfifo sizing, signal path |
+
+sz.py total: 22,327 / 24,000 budget (1,600+ headroom).
+
+## Bugs Fixed (ops_nv.py touchpoints)
+
+- **GPFIFO buffer sizing** — nvgpu maps the entire dmabuf into channel VA; 3MB consumed all channel VA → CE halt. Fix: 64KB gpfifo_area + per-channel small dmabufs with `MAP_FIXED` overlays.
+- **CWD signal race** — SoC MMIO doorbell is nanosecond-latency (no PCIe round-trip), causing a TOCTOU race on QMD release semaphores. Fix: `_tegra_signal` routes the final timeline signal through the GPFIFO pushbuffer path. Graph replay kernel chaining (`dependent_qmd0`) is unaffected.
+- **40-bit VA windows** — Orin has a 40-bit GPU VA space (1TB). Desktop addresses (`0x7294_0000_0000`) are out of range. Fix: use `0xFE_0000_0000` / `0xFD_0000_0000`.
+- **`synchronize()` before SLM realloc** — moved to separate PR (branch `nv-sync-before-slm-realloc`). General NV bug, not Tegra-specific.
+
+## Testing
+
+**Upstream suites** (run on Jetson Orin AGX 64GB, `NV=1`):
+
+- `test_ops.py` — 407 pass, 7 skip, 3 fail (sin/cos/tan trig precision — fails on master too)
+- `test_schedule.py` — 147 pass, 12 skip
+- `test_tensor.py` — 133 pass, 13 skip
+- `test_jit.py` — 17 pass, 1 skip, 1 fail (multi-device test — single iGPU; fails on master too)
+- `test_assign.py`, `test_tiny.py`, `test_schedule_cache.py`, `test_pattern_matcher.py`, `test_helpers.py` — all pass
+
+**Models:** GPT-2 medium (20 tokens, coherent), beautiful_mnist (loss decreasing)
+
+**Custom Tegra tests (27/27 pass):** edge cases (40-bit VA, all dtypes, alloc/free leak check, GPFIFO wraparound, 1M-thread grid, 8GB memory pressure), stress (10K rapid launches, 60s sustained matmul, concurrent GR+CE), model forward passes (MLP, CNN, transformer block vs numpy reference)
+
+**CI / lint:** ruff pass, mypy pass (our files clean; 13 pre-existing errors in upstream `test/mockgpu/amd/emu.py`), process replay no kernel diff, sz.py under budget. Desktop + MOCKGPU paths unchanged.

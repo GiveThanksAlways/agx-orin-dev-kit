@@ -1,6 +1,6 @@
 # How We Got Tegra Running in Tinygrad
 
-**Branch:** `PR-one-dot` at `95cdadaeb`
+**Branch:** `agx-orin-tegra-nv` at `e9874807f`
 **Base:** `upstream/master` at `c1183b887`
 
 ---
@@ -85,9 +85,9 @@ Fix: use `0xFE00000000` / `0xFD00000000` — near the top of 40-bit range, above
 | `tinygrad/runtime/support/nv/tegradev.py` | +225 (new) | TegraIface: rm_alloc, rm_control, alloc, free, device_fini |
 | `tinygrad/runtime/autogen/tegra_36.py` | +259 (new, autogen) | @c.record structs + ioctl callables from L4T r36.4.4 headers |
 | `tinygrad/runtime/autogen/__init__.py` | +10 | Autogen recipe: L4T source URL + tarball extraction |
-| `tinygrad/runtime/ops_nv.py` | +18/−8 (net +10) | TegraIface in _select_iface, signal guard, VA windows, gpfifo sizing |
+| `tinygrad/runtime/ops_nv.py` | +17/−8 (net +9) | TegraIface in _select_iface, signal guard, VA windows, gpfifo sizing |
 
-Total counted lines (sz.py): ~170 new. Autogen excluded by convention. Under the 24,000 CI budget with 2,400+ lines of headroom.
+Total counted lines (sz.py): 181 new. Autogen excluded by convention. Under the 24,000 CI budget with 1,600+ lines of headroom.
 
 ## Development History
 
@@ -125,7 +125,8 @@ No public documentation exists for driving ga10b compute from userspace without 
 
 ## Reading Order
 
-1. **01-overview.md** — this file
-2. **02-full-audit-line-by-line.md** — every line of every changed file, annotated
-3. **03-PR-extra-notes.md** — PR description, test results, reviewer concerns, risk assessment
+1. **04-tldr.md** — one-page summary (good for PR description)
+2. **01-overview.md** — this file
+3. **02-full-audit-line-by-line.md** — every line of every changed file, annotated
+4. **03-PR-extra-notes.md** — PR description, test results, reviewer concerns, risk assessment
 4. **PR-handmade-only.md** — handwritten development notes

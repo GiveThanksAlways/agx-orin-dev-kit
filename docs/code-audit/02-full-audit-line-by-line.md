@@ -671,7 +671,7 @@ The GPFIFO path serializes correctly because the GPU's Host processes GPFIFO ent
 
 **Was:** `host=options.host)`
 
-TegraIface uses the `uncached` flag to select write-combine vs inner-cacheable caching. Without this, all buffers would default to inner-cacheable, which is wrong for GPFIFO/control buffers that the CPU writes and the GPU reads via DMA (those need write-combine). The existing interfaces (NVKIface, PCIIface) accept `**kwargs` and ignore `uncached` — no behavior change on desktop.
+TegraIface uses the `uncached` flag to select write-combine vs inner-cacheable caching. Without this, all buffers would default to inner-cacheable, which is wrong for GPFIFO/control buffers that the CPU writes and the GPU reads via DMA (those need write-combine). The existing interfaces (NVKIface, PCIIface) already accept and use `uncached` in their `alloc()` — upstream just wasn't passing it through from `NVAllocator._alloc`.
 
 ### Line 577: `is_tegra()` method
 
@@ -744,20 +744,7 @@ Activates the signal path workaround. Placed here (after super().__init__, befor
 
 Orin has 40-bit GPU VA (1TB max). Desktop addresses at 0x7294/0x7293 × 2⁴⁰ are out of range. 0xFE/0xFD × 2³² are near the top of 40-bit space. These VA windows were reserved in `rm_alloc(NV01_MEMORY_VIRTUAL)` via `ALLOC_SPACE`.
 
-### Line 696: `synchronize()` before realloc
-
-```python
-    self.synchronize()
-    self.shader_local_mem, ok = self._realloc(self.shader_local_mem, ...)
-```
-
-**Was:** no `synchronize()` before `_realloc`.
-
-`_realloc` frees the old buffer and allocates a new one. If a kernel is still using the old buffer when it's freed, the GPU accesses unmapped memory. On desktop, RM's deferred-free mechanism delays the unmap. On Tegra, SMMU unmaps immediately. The `synchronize()` waits for all pending GPU work to complete before reallocating.
-
-This is arguably a bug fix for all platforms, but it's only visible on Tegra because RM masks the race with deferred frees. Could be upstreamed as a standalone fix.
-
-### Line 736: Tegra device hang guard
+### Line 735: Tegra device hang guard
 
 ```python
     if self.is_tegra(): raise RuntimeError("Tegra device hang, nvgpu driver resets GPU channel on fd close")
