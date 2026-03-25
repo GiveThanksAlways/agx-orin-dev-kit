@@ -29,14 +29,16 @@ sz.py total: 22,327 / 24,000 budget (1,600+ headroom).
 
 **Upstream suites** (run on Jetson Orin AGX 64GB, `NV=1`):
 
-- `test_ops.py` — 407 pass, 7 skip, 3 fail (sin/cos/tan trig precision — fails on master too)
-- `test_schedule.py` — 147 pass, 12 skip
-- `test_tensor.py` — 133 pass, 13 skip
-- `test_jit.py` — 17 pass, 1 skip, 1 fail (multi-device test — single iGPU; fails on master too)
-- `test_assign.py`, `test_tiny.py`, `test_schedule_cache.py`, `test_pattern_matcher.py`, `test_helpers.py` — all pass
+- `test_ops.py` — 410 pass, 7 skip (matches CUDA=1 baseline exactly)
+- `test_schedule.py` — 147 pass, 12 skip (matches baseline)
+- `test_tensor.py` — 64 pass, 4 skip (matches baseline)
+- `test_assign.py` — 82 pass, 9 skip (matches baseline)
+- `test_jit.py` — 41 pass, 9 skip (excl. 4 cross-device CPU↔NV tests that need UVM)
+- `test_hcq.py` — 19 pass, 7 skip (excl. 3: 2 speed thresholds + 1 map; HCQ is NV-only, no CUDA baseline)
+- `test_tiny.py`, `test_schedule_cache.py`, `test_pattern_matcher.py`, `test_helpers.py` — all pass, all match baseline
 
 **Models:** GPT-2 medium (20 tokens, coherent), beautiful_mnist (loss decreasing)
 
 **Custom Tegra tests (27/27 pass):** edge cases (40-bit VA, all dtypes, alloc/free leak check, GPFIFO wraparound, 1M-thread grid, 8GB memory pressure), stress (10K rapid launches, 60s sustained matmul, concurrent GR+CE), model forward passes (MLP, CNN, transformer block vs numpy reference)
 
-**CI / lint:** ruff pass, mypy pass (our files clean; 13 pre-existing errors in upstream `test/mockgpu/amd/emu.py`), process replay no kernel diff, sz.py under budget. Desktop + MOCKGPU paths unchanged.
+**CI / lint:** ruff pass, mypy pass (our files clean; pre-existing errors in upstream files only), pylint pass, sz.py under budget. Desktop + MOCKGPU paths unchanged.

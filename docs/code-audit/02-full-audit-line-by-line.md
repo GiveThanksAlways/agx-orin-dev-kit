@@ -627,7 +627,7 @@ This is the recipe for regenerating `tegra_36.py` from the L4T source. Follows t
 
 ---
 
-## File 4: `tinygrad/runtime/ops_nv.py` (+18/−8, net +10)
+## File 4: `tinygrad/runtime/ops_nv.py` (+17/−8, net +9)
 
 All changes in the diff, in order:
 
@@ -647,7 +647,7 @@ class NVComputeQueue(NVCommandQueue):
   _tegra_signal = False
 ```
 
-Controls whether QMD inline release semaphores are used for signals. Defaults to `False` (desktop behavior). Set to `True` on Tegra at line 638.
+Controls whether QMD inline release semaphores are used for signals. Defaults to `False` (desktop behavior). Set to `True` on Tegra at line 635.
 
 Why a class variable? `NVComputeQueue` instances are created fresh for each GPU operation (they're hardware command buffers, not persistent objects). There's no per-instance state to store this on. The queue doesn't have a reference to the device.
 
@@ -681,7 +681,7 @@ TegraIface uses the `uncached` flag to select write-combine vs inner-cacheable c
 
 Parallel to existing `is_nvd()` on line 576. Used in 8 places to guard Tegra-specific behavior. `isinstance` is O(1).
 
-### Line 580: `_select_iface` order
+### Line 581: `_select_iface` order
 
 ```python
     self.iface = self._select_iface(TegraIface, NVKIface, PCIIface)
@@ -703,7 +703,7 @@ TegraIface must be first because on Jetson with nvidia.ko loaded (CUDA compat), 
 
 64KB instead of 3MB. nvgpu's SETUP_BIND maps the entire dmabuf into the channel's internal VA. With 3MB, ALLOC_OBJ_CTX fails (not enough channel VA). TegraIface creates per-channel small dmabufs and MAP_FIXED overlays them into this area.
 
-### Lines 608–610: Smaller gpfifo entries and DMA offset
+### Lines 609–611: Smaller gpfifo entries and DMA offset
 
 ```python
     _gfe, _doff = (0x400, 0x3000) if self.is_tegra() else (0x10000, 0x100000)
@@ -716,7 +716,7 @@ TegraIface must be first because on Jetson with nvidia.ko loaded (CUDA compat), 
 
 Tegra: 1024 entries per channel (vs 65536 on desktop), DMA channel at offset 0x3000 (vs 0x100000). The assert verifies the layout doesn't overlap: the DMA offset must be past the compute ring (entries×8 bytes) plus one USERD page (0x1000). For Tegra: `0x3000 >= 0x400*8 + 0x1000 = 0x3000` — exactly fits.
 
-### Line 635: PMA disabled on Tegra
+### Line 632: PMA disabled on Tegra
 
 ```python
     self.pma_enabled = PMA.value > 0 and PROFILE >= 1 and not self.is_tegra()
@@ -726,7 +726,7 @@ Tegra: 1024 entries per channel (vs 65536 on desktop), DMA channel at offset 0x3
 
 PMA (Performance Monitoring API) uses RM-specific profiling commands that don't exist in nvgpu. Disabling on Tegra prevents AttributeError in `_prof_init`.
 
-### Line 638: Enable `_tegra_signal`
+### Line 635: Enable `_tegra_signal`
 
 ```python
     if self.is_tegra(): NVComputeQueue._tegra_signal = True  # force GPFIFO signal path
