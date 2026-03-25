@@ -16,7 +16,7 @@
 | `tinygrad/runtime/autogen/__init__.py` | **+10** | Autogen recipe for the above |
 | `tinygrad/runtime/ops_nv.py` | **+17/−8** (net +9) | Interface selection, VA windows, gpfifo sizing, signal path |
 
-sz.py total: 22,327 / 24,000 budget (1,600+ headroom).
+sz.py: +188 token-lines (tegradev.py = 181 counted; tegra_36.py excluded as autogen). Upstream master is already at 24,270 / 24,000.
 
 ## Bugs Fixed (ops_nv.py touchpoints)
 
@@ -41,4 +41,4 @@ sz.py total: 22,327 / 24,000 budget (1,600+ headroom).
 
 **Custom Tegra tests (27/27 pass):** edge cases (40-bit VA, all dtypes, alloc/free leak check, GPFIFO wraparound, 1M-thread grid, 8GB memory pressure), stress (10K rapid launches, 60s sustained matmul, concurrent GR+CE), model forward passes (MLP, CNN, transformer block vs numpy reference)
 
-**CI / lint:** ruff pass, mypy pass (our files clean; pre-existing errors in upstream files only), pylint pass, sz.py under budget. Desktop + MOCKGPU paths unchanged.
+**CI / lint:** ruff pass, mypy pass (our files clean; pre-existing errors in upstream files only), pylint pass, sz.py +188 token-lines (upstream already over 24K budget). Desktop + MOCKGPU paths unchanged.

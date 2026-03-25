@@ -1,7 +1,7 @@
 # How We Got Tegra Running in Tinygrad
 
-**Branch:** `agx-orin-tegra-nv` at `e9874807f`
-**Base:** `upstream/master` at `c1183b887`
+**Branch:** `agx-orin-tegra-nv` at `eea301469`
+**Base:** `upstream/master` at `713b322e7`
 
 ---
 
@@ -87,7 +87,7 @@ Fix: use `0xFE00000000` / `0xFD00000000` — near the top of 40-bit range, above
 | `tinygrad/runtime/autogen/__init__.py` | +10 | Autogen recipe: L4T source URL + tarball extraction |
 | `tinygrad/runtime/ops_nv.py` | +17/−8 (net +9) | TegraIface in _select_iface, signal guard, VA windows, gpfifo sizing |
 
-Total counted lines (sz.py): 181 new. Autogen excluded by convention. Under the 24,000 CI budget with 1,600+ lines of headroom.
+Total counted lines (sz.py): +188 token-lines (tegradev.py = 181). Autogen excluded by convention. Upstream master is already at 24,270 / 24,000 budget.
 
 ## Development History
 

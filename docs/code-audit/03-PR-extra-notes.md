@@ -93,13 +93,13 @@ Run from `external/tinygrad/`:
 | Ruff | Pass | `ruff check .` (full repo, tinygrad's pyproject.toml) |
 | Mypy | Pass (our files clean) | `mypy` (full repo) — pre-existing errors in upstream files only, 0 in our files |
 | Pylint | Pass | `pylint --disable=all -e W0311 -e C0303 --indent-string='  ' --recursive=y .` |
-| sz.py | 22,327 (budget 24,000) | tegradev.py = 181 counted lines; tegra_36.py excluded (autogen) |
+| sz.py | 24,458 (budget 24,000; upstream master is 24,270) | tegradev.py = 181 counted lines; tegra_36.py excluded (autogen) |
 
 Ruff config: line-length=150, indent-width=2, target-version=py311 (see `pyproject.toml` for full rule set).
 
 ### Pre-existing Failures
 
-Verified by running the same test suites on `upstream/master` at `c1183b887` with `CUDA=1` as baseline. All numbers match — see test table above.
+Verified by running the same test suites on `upstream/master` at `713b322e7` with `CUDA=1` as baseline. All numbers match — see test table above.
 
 **7 Known Failures (not introduced by this PR):**
 
@@ -160,7 +160,7 @@ Tests live in [`examples/tinygrad/tests/`](../../examples/tinygrad/tests/) with 
 ### Passes without changes
 
 - Linter (ruff, pylint, mypy) — verified locally with tinygrad's pyproject.toml.
-- sz.py: 22,327 < 24,000. tegradev.py = 181 counted lines. tegra_36.py excluded (autogen).
+- sz.py: 24,458 token-lines (upstream master is 24,270 — repo already over 24K budget). tegradev.py = 181 counted lines. tegra_36.py excluded (autogen). Our delta is +188 token-lines.
 - MOCKGPU: TegraIface skips cleanly (no `/dev/nvgpu/igpu0/ctrl`), NVKIface mock path works.
 - Desktop NV tests (testnvidiagpu, testmorenvidiagpu): desktop codepath unchanged. `_tegra_signal` = False, `is_tegra()` = False, no Tegra code executes.
 
@@ -225,5 +225,5 @@ The underlying nvmap allocation handles large SMMU mappings. 40-bit VA supports 
 - [x] Pre-commit hooks: ruff, test_tiny, mypy
 - [x] Follows existing patterns — `TegraIface` matches `NVKIface`/`PCIIface` interface
 - [x] One new file (225 lines), one autogen file (259 lines), 25 lines touched in ops_nv.py
-- [x] Under sz.py budget — 181 counted lines, 1,600+ headroom
+- [x] sz.py: +188 token-lines (tegradev.py = 181 counted; tegra_36.py excluded as autogen). Upstream master is already at 24,270 / 24,000
 - [x] End-to-end validated: GPT-2 inference, beautiful_mnist training, 60s sustained matmul, 10K kernel launches
