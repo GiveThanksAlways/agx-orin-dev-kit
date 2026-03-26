@@ -10,7 +10,7 @@
 - Nvidia RM (resource manager) has an object model, every GPU resource (device, subdevice, vaspace, channel group, channel, compute obj)
 - `rm_alloc` gives integer handle for the alloc that happened. TinyGrads `NVDevice.__init__` works with this
 
-## class TegraIface
+## class NVGPUIface
 
 ### rm_alloc
 

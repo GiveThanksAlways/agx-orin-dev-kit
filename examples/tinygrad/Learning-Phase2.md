@@ -535,7 +535,7 @@ Since we know the Orin AGX has IO_COHERENCE (confirmed by GET_CHARACTERISTICS fl
 
 1. **Encapsulate the full lifecycle:** alloc → mmap → gpu_map → cleanup
 2. **Track resources** for proper cleanup (no leaked handles or fds)
-3. **Clean API** that Phase 3 and the eventual TegraIface can use directly
+3. **Clean API** that Phase 3 and the eventual NVGPUIface can use directly
 4. **Sensible defaults** (IOVMM heap, page alignment, WRITE_COMBINE flags)
 
 ### The classes
@@ -779,7 +779,7 @@ Phase 2 proves that CPU and GPU can share memory seamlessly on the Jetson Orin. 
   - Ring the doorbell (work_submit_token)
   - Dispatch a compute kernel and verify output
   
-- **Phase 4:** Wrap everything in TegraIface for tinygrad
+- **Phase 4:** Wrap everything in NVGPUIface for tinygrad
   - Plug into tinygrad's NVDevice
   - `NV=1 python3 -c "from tinygrad import Tensor; print(Tensor([1,2,3]).numpy())"`
 

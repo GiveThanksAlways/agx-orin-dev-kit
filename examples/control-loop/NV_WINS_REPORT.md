@@ -27,7 +27,7 @@
 
 ### The key insight: Tegra unified memory bypass
 
-On Jetson's Tegra SoC, CPU and GPU share the same physical DRAM. Every GPU buffer allocated by tinygrad's TegraIface is already mmap'd to a CPU-accessible address. The `HCQBuffer.cpu_view()` exposes this.
+On Jetson's Tegra SoC, CPU and GPU share the same physical DRAM. Every GPU buffer allocated by tinygrad's NVGPUIface is already mmap'd to a CPU-accessible address. The `HCQBuffer.cpu_view()` exposes this.
 
 Instead of going through the SDMA DMA engine for CPU↔GPU data transfer (which adds ~1,000 µs of overhead for queue submission, signal polling, and staging buffer copies), we write/read directly via `ctypes.memmove`:
 

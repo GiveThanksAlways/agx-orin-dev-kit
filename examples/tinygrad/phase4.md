@@ -1,4 +1,4 @@
-# Phase 4: TegraIface Integration
+# Phase 4: NVGPUIface Integration
 
 **Status:** COMPLETE ✅  
 **Parent doc:** [nv-attempt.md](nv-attempt.md)  
@@ -7,7 +7,7 @@
 
 ## Goal
 
-Build `TegraIface` class that plugs into tinygrad's NV runtime (`ops_nv.py`), enabling `NV=1` on Jetson Orin.
+Build `NVGPUIface` class that plugs into tinygrad's NV runtime (`ops_nv.py`), enabling `NV=1` on Jetson Orin.
 
 ## Result
 
@@ -27,14 +27,14 @@ NV=1 python3 -c "from tinygrad import Tensor; print((Tensor([1,2,3]) + Tensor([4
 
 ## Architecture
 
-TegraIface replaces the NVK/PCI driver layer while keeping tinygrad's GPU programming layer (QMD, shaders, push buffers) unchanged:
+NVGPUIface replaces the NVK/PCI driver layer while keeping tinygrad's GPU programming layer (QMD, shaders, push buffers) unchanged:
 
 ```
 tinygrad HCQ (GPU programming)
     │
     ├── NVKIface (desktop open kernel RM)
     ├── PCIIface (desktop proprietary PCI)
-    └── TegraIface (Jetson nvgpu+nvmap)  ← NEW
+    └── NVGPUIface (Jetson nvgpu+nvmap)  ← NEW
 ```
 
 ### Key Implementation Details
@@ -66,7 +66,7 @@ Found in `nvgpu/os/linux/linux-channel.c` line 518-524:
 
 ### Files Modified
 
-- **`tinygrad/tinygrad/runtime/ops_nv.py`**: TegraIface class (~400 lines) + NVDevice Tegra paths
+- **`tinygrad/tinygrad/runtime/ops_nv.py`**: NVGPUIface class (~400 lines) + NVDevice Tegra paths
 - **`tests/tegra_helpers.py`**: Shared test helpers (ctypes structs, ioctl codes, channel setup)
 - **`tests/test_two_channels.py`**: Validates compute + DMA channels with ALLOC_OBJ_CTX
 - **`tests/test_gpu_submit.py`**: Validates full GPU command submission with semaphore release
@@ -74,7 +74,7 @@ Found in `nvgpu/os/linux/linux-channel.c` line 518-524:
 ## Tasks
 
 - [x] Study NVKIface and PCIIface interface contracts
-- [x] Implement TegraIface class with nvgpu/nvmap backend
+- [x] Implement NVGPUIface class with nvgpu/nvmap backend
 - [x] Replace UVM memory ops with nvmap allocator
 - [x] Replace RM channel creation with nvgpu TSG+channel pipeline
 - [x] Replace RM GPFIFO submit with usermode submit
@@ -91,11 +91,11 @@ Found in `nvgpu/os/linux/linux-channel.c` line 518-524:
 
 ## Crash Investigation Timeline
 
-1. Initial TegraIface with 3MB gpfifo_area → ALLOC_OBJ_CTX → system freeze
+1. Initial NVGPUIface with 3MB gpfifo_area → ALLOC_OBJ_CTX → system freeze
 2. DMA channel with gpfifo_dmabuf_offset=0x100000 → EINVAL (caught by kernel)
 3. Created test_channel_variants.py: proved 8KB buffer PASSES, 3MB buffer CRASHES
 4. Read kernel source (linux-channel.c): found both constraints
 5. Created tests/test_two_channels.py: validated two channels with small buffers
 6. Created tests/test_gpu_submit.py: validated GPU write 0xDEADBEEF42 to semaphore
-7. Fixed TegraIface: per-channel small buffers + MAP_FIXED overlays
+7. Fixed NVGPUIface: per-channel small buffers + MAP_FIXED overlays
 8. NV=1 tinygrad works end-to-end ✅

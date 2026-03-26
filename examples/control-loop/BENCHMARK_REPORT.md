@@ -30,7 +30,7 @@ The bottleneck is in the CPU↔GPU data transfer path — see [Section 6](#6-com
 
 | Framework               | Backend      | Description                                                                                 |
 | ----------------------- | ------------ | ------------------------------------------------------------------------------------------- |
-| **tinygrad NV=1**       | TegraIface   | Direct GPU command queue via nvgpu ioctls (custom Orin port), TinyJit compiled graph replay |
+| **tinygrad NV=1**       | NVGPUIface   | Direct GPU command queue via nvgpu ioctls (custom Orin port), TinyJit compiled graph replay |
 | **PyTorch eager**       | CUDA Runtime | Standard `torch.nn.Module.forward()` + `torch.cuda.synchronize()`                           |
 | **PyTorch CUDA graphs** | CUDA Runtime | Pre-captured CUDA graph replay via `torch.cuda.CUDAGraph()`                                 |
 
@@ -277,7 +277,7 @@ The bottleneck is the CPU↔GPU data transfer path. Fixing these would make tiny
 
 - **Hardware**: NVIDIA Jetson AGX Orin 64GB Developer Kit
 - **OS**: NixOS (jetpack-nixos), JetPack 6 / L4T
-- **GPU clock**: Boosted to max via TegraIface (sysfs min_freq = max_freq)
+- **GPU clock**: Boosted to max via NVGPUIface (sysfs min_freq = max_freq)
 - **tinygrad**: Custom NV=1 Orin port (branch `control-loop-benchmarks-NV-tinygrad` in `external/tinygrad`)
 - **PyTorch**: 2.9.1 built from source with CUDA support (nixpkgs, SM 8.7)
 - **Python**: 3.13 (tinygrad env), 3.12 (PyTorch env)

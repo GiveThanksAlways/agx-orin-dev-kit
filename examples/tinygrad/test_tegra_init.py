@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Standalone test: mirrors TegraIface's NVDevice.__init__ sequence step-by-step.
+Standalone test: mirrors NVGPUIface's NVDevice.__init__ sequence step-by-step.
 Tests each phase independently to find the exact failure point.
 
 Run: python3 -u test_tegra_init.py
@@ -194,7 +194,7 @@ def do_mmap(addr, size, fd, offset=0, fixed=False):
     return r
 
 # ============================================================================
-# Main test — mirrors NVDevice.__init__ with TegraIface
+# Main test — mirrors NVDevice.__init__ with NVGPUIface
 # ============================================================================
 def main():
     ENTRIES = 1024  # Match test_nvgpu.py (tinygrad uses 0x10000)

@@ -18,7 +18,7 @@
 | Phase 1: Reverse-Engineer nvgpu IOCTLs | **COMPLETE** ✅ | [phase1.md](phase1.md) | All 39 ioctls decoded. 7/7 tests pass. Compute class allocated. |
 | Phase 2: Memory Management via nvmap | **COMPLETE** ✅ | [phase2.md](phase2.md) | 11/11 tests pass. mmap, GPU VA, coherence, cacheability all proven. |
 | Phase 3: Command Submission | **COMPLETE** ✅ | [phase3.md](phase3.md) | 15/15 tests pass. GPFIFO submit, doorbell, QMD compute dispatch, shader compilation. |
-| Phase 4: TegraIface Integration | **COMPLETE** ✅ | [phase4.md](phase4.md) | TegraIface in ops_nv.py. `NV=1` tinygrad works: tensors, matmul, conv2d. |
+| Phase 4: NVGPUIface Integration | **COMPLETE** ✅ | [phase4.md](phase4.md) | NVGPUIface in ops_nv.py. `NV=1` tinygrad works: tensors, matmul, conv2d. |
 
 **Learning docs:** [Learning-Phase1.md](Learning-Phase1.md), [Learning-Phase4.md](Learning-Phase4.md) — full walkthroughs of methodology and discoveries.
 
@@ -26,7 +26,7 @@
 
 ## TL;DR
 
-**NV backend now works on Jetson Orin AGX (JetPack 6)** via a new `TegraIface` backend. Both existing interfaces (NVK and PCI) fail for fundamental architectural reasons (see below), so we built a third interface that talks directly to nvgpu/nvmap.
+**NV backend now works on Jetson Orin AGX (JetPack 6)** via a new `NVGPUIface` backend. Both existing interfaces (NVK and PCI) fail for fundamental architectural reasons (see below), so we built a third interface that talks directly to nvgpu/nvmap.
 
 **All 4 phases are COMPLETE.** The full pipeline — ioctl reverse-engineering, memory management, command submission, and tinygrad integration — is working. `NV=1 python3 -c "from tinygrad import Tensor; print((Tensor([1,2,3]) + Tensor([4,5,6])).numpy())"` outputs `[5 7 9]`. Matrix multiply, conv2d, and 1024x1024 matmul (~65 GFLOPS) all verified.
 
@@ -221,7 +221,7 @@ There are three possible approaches, ordered by feasibility:
 
 ### Option A: nvgpu Backend (New Backend) — **CHOSEN, COMPLETE** ✅
 
-Write a new tinygrad backend (`TegraIface`) that uses the nvgpu/nvmap ioctls directly.
+Write a new tinygrad backend (`NVGPUIface`) that uses the nvgpu/nvmap ioctls directly.
 
 ---
 
@@ -329,7 +329,7 @@ Write a new tinygrad backend (`TegraIface`) that uses the nvgpu/nvmap ioctls dir
 
 ---
 
-#### Phase 4: TegraIface Integration — **COMPLETE** ✅
+#### Phase 4: NVGPUIface Integration — **COMPLETE** ✅
 
 **Working doc:** [phase4.md](phase4.md)  
 **Learning doc:** [Learning-Phase4.md](Learning-Phase4.md)
@@ -345,20 +345,20 @@ NV=1 python3 -c "from tinygrad import Tensor; print((Tensor([1,2,3]) + Tensor([4
 
 **Critical bug found & fixed:** nvgpu kernel maps the ENTIRE gpfifo dmabuf into GPU VA. A 3MB dmabuf fragmented the VA space and crashed ALLOC_OBJ_CTX (system freeze). Fix: per-channel small dedicated buffers (8KB ring + 4KB userd) with MAP_FIXED overlays.
 
-**Key architecture:** TegraIface translates tinygrad's RM API calls to nvgpu/nvmap equivalents. ~400 lines added to `ops_nv.py`. The GPU programming layer (QMD, shaders, push buffers) is unchanged.
+**Key architecture:** NVGPUIface translates tinygrad's RM API calls to nvgpu/nvmap equivalents. ~400 lines added to `ops_nv.py`. The GPU programming layer (QMD, shaders, push buffers) is unchanged.
 
-**Goal:** Build `TegraIface` class that plugs into tinygrad's NV runtime.
+**Goal:** Build `NVGPUIface` class that plugs into tinygrad's NV runtime.
 
 **Tasks:**
 1. **Study `NVKIface` and `PCIIface`** — understand the interface contract ✅
-2. **Implement `TegraIface`** — same interface, but using nvgpu/nvmap ioctls instead of RM ✅
+2. **Implement `NVGPUIface`** — same interface, but using nvgpu/nvmap ioctls instead of RM ✅
 3. **Memory management** — replace UVM with nvmap-based allocator ✅
 4. **Channel management** — replace RM channel creation with nvgpu TSG+channel ✅
 5. **Command submission** — replace RM GPFIFO submit with usermode submit ✅
 6. **Add detection** — check for `/dev/nvgpu/igpu0/ctrl` in `_select_iface()` ✅
 7. **Test incrementally** — vector add -> matmul -> conv2d -> GPT-2 ✅ (GPT-2 not yet tested)
 
-**Key info:** tinygrad's NV backend (ops_nv.py) already has Ampere QMD formatting, push buffer construction, and shader compilation via PTX. TegraIface only needs to replace the _driver layer_ (how memory is allocated and how commands are submitted), NOT the _GPU programming layer_ (QMD format, shader ISA, class methods).
+**Key info:** tinygrad's NV backend (ops_nv.py) already has Ampere QMD formatting, push buffer construction, and shader compilation via PTX. NVGPUIface only needs to replace the _driver layer_ (how memory is allocated and how commands are submitted), NOT the _GPU programming layer_ (QMD format, shader ISA, class methods).
 
 ---
 
@@ -395,7 +395,7 @@ For **production use today**: `NV=1` now works alongside `CUDA=1`. NV gives dire
 | `phase1.md` | Phase 1 working doc (COMPLETE) — ioctl decode, struct tables, test results |
 | `phase2.md` | Phase 2 working doc (COMPLETE) — memory management, mmap, coherence |
 | `phase3.md` | Phase 3 working doc (COMPLETE) — command submission, doorbell, QMD, shaders |
-| `phase4.md` | Phase 4 working doc (COMPLETE) — TegraIface integration, crash investigation |
+| `phase4.md` | Phase 4 working doc (COMPLETE) — NVGPUIface integration, crash investigation |
 | `Learning-Phase1.md` | Teaching doc — Phase 1 methodology, ioctl reverse-engineering |
 | `Learning-Phase4.md` | Teaching doc — Phase 4 methodology, kernel constraints, MAP_FIXED technique |
 | `test_nvgpu.py` | Python ctypes test — 15/15 passing, full channel+compute pipeline |

@@ -1,6 +1,6 @@
 # Phase 1: Reverse-Engineer nvgpu IOCTLs — Working Document
 
-**Goal:** Map the complete ioctl interface for `/dev/nvgpu/igpu0/ctrl`, `/dev/nvmap`, and associated fd-based devices so we can build a tinygrad `TegraIface`.
+**Goal:** Map the complete ioctl interface for `/dev/nvgpu/igpu0/ctrl`, `/dev/nvmap`, and associated fd-based devices so we can build a tinygrad `NVGPUIface`.
 
 ## TODO Checklist
 
@@ -14,7 +14,7 @@
 - [x] Test basic ioctls from Python (GPU characteristics, memory alloc)
 - [x] Test ALLOC_AS, MAP_BUFFER_EX, TSG, channel, SETUP_BIND
 - [x] **ALL 7/7 TESTS PASS — compute class allocated!**
-- [ ] Build minimal `TegraIface` prototype
+- [ ] Build minimal `NVGPUIface` prototype
 
 ## Key Finding: CUDA Uses Usermode Submit on Jetson!
 
@@ -275,7 +275,7 @@ All structs verified by running ioctls successfully against the kernel:
 
 ## Next Steps
 
-1. **Build minimal `TegraIface` prototype** — TegraDevice + TegraAllocator + TegraCompiler
+1. **Build minimal `NVGPUIface` prototype** — TegraDevice + TegraAllocator + TegraCompiler
    - Memory: nvmap CREATE+ALLOC+GET_FD -> MAP_BUFFER_EX
    - Channel: TSG -> subctx -> channel -> AS_bind -> TSG_bind -> WDT -> SETUP_BIND
    - Compute: ALLOC_OBJ_CTX(0xc7c0) -> push methods via GPFIFO -> doorbell

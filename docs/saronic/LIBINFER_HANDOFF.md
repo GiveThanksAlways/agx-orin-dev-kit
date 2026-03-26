@@ -304,7 +304,7 @@ Pre-computed `mInputIndices` / `mOutputIndices` vectors built during `load()`, e
 - Models where TRT's fusion heuristics don't fire
 - Development speed — tinygrad can JIT compile and run a model in seconds vs. TRT's multi-minute engine build
 
-**What to try**: Build the same YOLOv8n-pose model in tinygrad (it supports ONNX import), run on the same Orin with `NV=1`, and compare latency. Our tinygrad TegraIface work (`external/tinygrad/`) already has the NV backend running. If tinygrad is within 2× of TRT on these models, that's interesting. If it's 5×+ slower, TRT is the clear choice for production.
+**What to try**: Build the same YOLOv8n-pose model in tinygrad (it supports ONNX import), run on the same Orin with `NV=1`, and compare latency. Our tinygrad NVGPUIface work (`external/tinygrad/`) already has the NV backend running. If tinygrad is within 2× of TRT on these models, that's interesting. If it's 5×+ slower, TRT is the clear choice for production.
 
 **Benchmark script to write**:
 ```python

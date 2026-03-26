@@ -25,7 +25,7 @@ The key fix was in `tinygrad/codegen/opt/heuristic.py` — the matvec pattern ma
 All changes are on branch `nv-agx-orin-dev-kit`. Only 4 files are modified from upstream:
 
 1. **`tinygrad/codegen/opt/heuristic.py`** — Matvec heuristic: CAST unwrap + recursive INDEX finder (commit `2439279b1`)
-2. **`tinygrad/runtime/ops_nv.py`** — TegraIface: VA window reservation fix (P0), 2MB alloc_align for large buffers (P1)
+2. **`tinygrad/runtime/ops_nv.py`** — NVGPUIface: VA window reservation fix (P0), 2MB alloc_align for large buffers (P1)
 3. **`tinygrad/renderer/ptx.py`** — Decompose vectorized global loads/stores into scalar ops for NV backend (fixes MISALIGNED_ADDR on Tegra)
 4. **`tinygrad/runtime/support/compiler_cuda.py`** — CUDA_INCLUDE_PATH for NixOS
 
@@ -282,7 +282,7 @@ This is a multi-day research project. The code locations are:
 | File | What |
 |------|------|
 | `tinygrad/codegen/opt/heuristic.py` | **OUR FIX** — matvec pattern match |
-| `tinygrad/runtime/ops_nv.py` | **OUR FIX** — TegraIface VA + alloc |
+| `tinygrad/runtime/ops_nv.py` | **OUR FIX** — NVGPUIface VA + alloc |
 | `tinygrad/renderer/ptx.py` | **OUR FIX** — scalar load decomposition |
 | `tinygrad/apps/llm.py` | LLM app — models dict, Transformer, generate() |
 | `tinygrad/nn/state.py` | GGUF loading, Q6_K dequant |

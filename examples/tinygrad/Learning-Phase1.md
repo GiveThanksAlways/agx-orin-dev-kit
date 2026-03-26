@@ -30,9 +30,9 @@ tinygrad's NV backend (`ops_nv.py`) has two interfaces:
 - **NVKIface** — talks to `/dev/nvidiactl` via RM ioctls (needs nvidia-uvm, which doesn't exist on Jetson)
 - **PCIIface** — directly maps PCI BARs (Jetson GPU is on platform bus, not PCI)
 
-Both fail on Jetson. We need a third interface: **TegraIface** — that talks to nvgpu/nvmap.
+Both fail on Jetson. We need a third interface: **NVGPUIface** — that talks to nvgpu/nvmap.
 
-Before we can build TegraIface, we need to know exactly what ioctls to call, in what order, with what struct layouts. That's what Phase 1 is about.
+Before we can build NVGPUIface, we need to know exactly what ioctls to call, in what order, with what struct layouts. That's what Phase 1 is about.
 
 ---
 
@@ -467,7 +467,7 @@ CPU: write to userd doorbell  ← another memory write
 GPU: picks up new work from GPFIFO ring buffer
 ```
 
-This is much faster — zero syscall overhead for submissions. CUDA on Jetson uses this, and our TegraIface will too.
+This is much faster — zero syscall overhead for submissions. CUDA on Jetson uses this, and our NVGPUIface will too.
 
 ### GPFIFO Ring Buffer
 
@@ -619,6 +619,6 @@ With Phase 1 complete, we've proven that Python can talk directly to the GPU via
 
 - **Phase 2:** Actually read/write GPU memory (mmap nvmap handles, verify CPU↔GPU coherence)
 - **Phase 3:** Push actual compute commands (GPFIFO entries, QMD, shader dispatch)
-- **Phase 4:** Wrap it all in a `TegraIface` class that plugs into tinygrad
+- **Phase 4:** Wrap it all in a `NVGPUIface` class that plugs into tinygrad
 
 The hardest reverse-engineering work is done. Phases 2-4 are engineering with a known API.

@@ -6,7 +6,7 @@
 |---|---|
 | **Base** | `upstream/master` @ `b3cdb6106` ("clean up expand_multi [pr] (#14865)") |
 | **Branch** | `prepare-to-upstream` → merged into `testing-merge` via fast-forward |
-| **Commit** | `c065f7dee` "runtime/ops_nv: add TegraIface for Jetson Orin (nvgpu/nvmap) NV=1 support" |
+| **Commit** | `c065f7dee` "runtime/ops_nv: add NVGPUIface for Jetson Orin (nvgpu/nvmap) NV=1 support" |
 | **Files changed** | 1 (`tinygrad/runtime/ops_nv.py`) |
 | **Diff** | +355 insertions, −9 deletions (net +346 lines) |
 | **sz.py total** | 21,633 (upstream: 21,341, delta: +292 by sz.py counting) |
@@ -17,7 +17,7 @@
 
 ## What This PR Does
 
-Adds a third `HCQInterface` implementation — **`TegraIface`** — alongside the existing `NVKIface` (NVK/Mesa kernel driver) and `PCIIface` (NVIDIA proprietary PCI driver). TegraIface enables `NV=1` on NVIDIA Jetson AGX Orin and other Tegra SoCs that use the `nvgpu` + `nvmap` kernel drivers (JetPack 6).
+Adds a third `HCQInterface` implementation — **`NVGPUIface`** — alongside the existing `NVKIface` (NVK/Mesa kernel driver) and `PCIIface` (NVIDIA proprietary PCI driver). NVGPUIface enables `NV=1` on NVIDIA Jetson AGX Orin and other Tegra SoCs that use the `nvgpu` + `nvmap` kernel drivers (JetPack 6).
 
 ### Why a new interface?
 
@@ -31,7 +31,7 @@ The original `nv-agx-orin-dev-kit` branch contained 18 commits with changes to 7
 
 | File | Original Change | Decision | Reason |
 |---|---|---|---|
-| `ops_nv.py` | TegraIface + NVDevice mods | **INCLUDED** | Core port — the entire point |
+| `ops_nv.py` | NVGPUIface + NVDevice mods | **INCLUDED** | Core port — the entire point |
 | `heuristic.py` | +43/−22 matvec for fused CAST/MUL | **EXCLUDED** | Optimization, not correctness. Submit separately. |
 | `search.py` | +4/−1 fork context on Linux | **EXCLUDED** | NixOS-specific workaround |
 | `state.py` | +7/−1 BF16 GGML tensor support | **EXCLUDED** | Separate feature, not Tegra-specific |
@@ -63,9 +63,9 @@ The original branch added **+748 lines** to ops_nv.py (836 → 1584). This clean
 +import os, ctypes, contextlib, re, functools, mmap, struct, array, sys, weakref, fcntl
 ```
 
-**Why**: TegraIface uses `fcntl.ioctl()` for all nvgpu/nvmap kernel calls. `fcntl` is a stdlib module, no new dependencies.
+**Why**: NVGPUIface uses `fcntl.ioctl()` for all nvgpu/nvmap kernel calls. `fcntl` is a stdlib module, no new dependencies.
 
-**Risk**: None — `fcntl` is only imported, never called unless TegraIface is instantiated. On non-Linux systems, `sys.platform != 'win32'` assertion on line 2 already guards.
+**Risk**: None — `fcntl` is only imported, never called unless NVGPUIface is instantiated. On non-Linux systems, `sys.platform != 'win32'` assertion on line 2 already guards.
 
 ---
 
@@ -83,11 +83,11 @@ The original branch added **+748 lines** to ops_nv.py (836 → 1584). This clean
 
 ---
 
-### 3. `_tegra_signal` ClassVar on NVComputeQueue (lines 130–131)
+### 3. `_nvgpu_signal` ClassVar on NVComputeQueue (lines 130–131)
 
 ```python
 class NVComputeQueue(NVCommandQueue):
-+  _tegra_signal: ClassVar[bool] = False
++  _nvgpu_signal: ClassVar[bool] = False
 ```
 
 **Why**: Signal race prevention. On Tegra, we cannot reuse QMD (Queue Meta Data) slots for signalling because the pushbuffer signal path differs from desktop. This flag forces `signal()` to always use pushbuffer-based signalling instead of embedding signals in QMD.
@@ -100,10 +100,10 @@ class NVComputeQueue(NVCommandQueue):
 
 ```python
   def signal(self, signal:HCQSignal, value:sint=0):
-+    if self._tegra_signal: self.active_qmd = None
++    if self._nvgpu_signal: self.active_qmd = None
 ```
 
-**Why**: When `_tegra_signal` is True, clearing `active_qmd` forces the method to skip the "embed signal in QMD release slot" fast path and fall through to the pushbuffer `NVC6C0_SET_OBJECT` + `RELEASE_MEMBAR` path below. The QMD release path assumes desktop memory semantics that don't hold on Tegra.
+**Why**: When `_nvgpu_signal` is True, clearing `active_qmd` forces the method to skip the "embed signal in QMD release slot" fast path and fall through to the pushbuffer `NVC6C0_SET_OBJECT` + `RELEASE_MEMBAR` path below. The QMD release path assumes desktop memory semantics that don't hold on Tegra.
 
 **Risk**: Performance — pushbuffer signals are slightly slower than QMD embedding. In practice this is negligible vs. kernel execution time.
 
@@ -118,7 +118,7 @@ class NVComputeQueue(NVCommandQueue):
 +    return self.dev.iface.alloc(size, cpu_access=options.cpu_access, host=options.host, uncached=options.uncached)
 ```
 
-**Why**: Passes the `uncached` flag through to the interface. Both NVKIface and PCIIface silently ignore it (`**kwargs`). TegraIface uses it to select write-combine vs. cached mapping for nvmap buffers.
+**Why**: Passes the `uncached` flag through to the interface. Both NVKIface and PCIIface silently ignore it (`**kwargs`). NVGPUIface uses it to select write-combine vs. cached mapping for nvmap buffers.
 
 **Risk**: None for desktop — extra kwarg is absorbed by `**kwargs`.
 
@@ -128,14 +128,14 @@ class NVComputeQueue(NVCommandQueue):
 
 ```python
 +  def _copyout(self, dest:memoryview, src:HCQBuffer):
-+    if self.dev.is_tegra():
++    if self.dev.is_nvgpu():
 +      self.dev.synchronize()
 +      ctypes.memmove(mv_address(dest), src.va_addr, len(dest))
 +      return
 +    super()._copyout(dest, src)
 +
 +  def _copyin(self, dest:HCQBuffer, src:memoryview):
-+    if self.dev.is_tegra():
++    if self.dev.is_nvgpu():
 +      self.dev.synchronize()
 +      ctypes.memmove(dest.va_addr, mv_address(src), len(src))
 +      return
@@ -232,11 +232,11 @@ Deduplicates the nvmap CREATE→ALLOC→GET_FD pattern. Called 3 times: once in 
 
 ---
 
-### 8. `_TegraMem` dataclass (lines 706–707)
+### 8. `_NVGPUMem` dataclass (lines 706–707)
 
 ```python
 @dataclass
-class _TegraMem:
+class _NVGPUMem:
   handle: int; dmabuf_fd: int; gpu_va: int; size: int; cpu_addr: int = 0; hMemory: int = 0
 ```
 
@@ -244,12 +244,12 @@ Tracks per-allocation metadata for cleanup. `hMemory` is the fake RM handle assi
 
 ---
 
-### 9. `TegraIface` Class (lines 709–919)
+### 9. `NVGPUIface` Class (lines 709–919)
 
 #### 9a. Class Variables & `__init__` (lines 710–736)
 
 ```python
-class TegraIface:
+class NVGPUIface:
   _inited: ClassVar[bool] = False
   _nvmap_fd: ClassVar[int] = -1
   _ctrl_fd: ClassVar[int] = -1
@@ -320,10 +320,10 @@ Cleanup order: unmap from GPU AS → munmap CPU → close dmabuf fd → free nvm
 
 ### 10. NVDevice Changes
 
-#### 10a. `is_tegra()` method (line 921)
+#### 10a. `is_nvgpu()` method (line 921)
 
 ```python
-def is_tegra(self) -> bool: return isinstance(self.iface, TegraIface)
+def is_nvgpu(self) -> bool: return isinstance(self.iface, NVGPUIface)
 ```
 
 Convenience method matching the existing `is_nvd()` pattern.
@@ -332,16 +332,16 @@ Convenience method matching the existing `is_nvd()` pattern.
 
 ```python
 -    self.iface = self._select_iface(NVKIface, PCIIface)
-+    self.iface = self._select_iface(TegraIface, NVKIface, PCIIface)
++    self.iface = self._select_iface(NVGPUIface, NVKIface, PCIIface)
 ```
 
-TegraIface is tried first because `_select_iface` iterates in order and stops at the first that succeeds. TegraIface's `__init__` raises `FileNotFoundError` if `/dev/nvgpu/igpu0/ctrl` doesn't exist, so it silently falls through on desktop systems.
+NVGPUIface is tried first because `_select_iface` iterates in order and stops at the first that succeeds. NVGPUIface's `__init__` raises `FileNotFoundError` if `/dev/nvgpu/igpu0/ctrl` doesn't exist, so it silently falls through on desktop systems.
 
 #### 10c. `gpfifo_area` size (line 938)
 
 ```python
 -    self.gpfifo_area = self.iface.alloc(0x300000, ...)
-+    self.gpfifo_area = self.iface.alloc(0x10000 if self.is_tegra() else 0x300000, ...)
++    self.gpfifo_area = self.iface.alloc(0x10000 if self.is_nvgpu() else 0x300000, ...)
 ```
 
 Desktop: 3MB gpfifo area for 0x10000 entries per FIFO. Tegra: 64KB for 1024 entries per FIFO. Tegra's nvgpu driver has a lower maximum GPFIFO size.
@@ -349,7 +349,7 @@ Desktop: 3MB gpfifo area for 0x10000 entries per FIFO. Tegra: 64KB for 1024 entr
 #### 10d. GPFIFO entry count (lines 944–950)
 
 ```python
-+    if self.is_tegra():
++    if self.is_nvgpu():
 +      self.compute_gpfifo = self._new_gpu_fifo(..., entries=1024, ...)
 +      self.dma_gpfifo = self._new_gpu_fifo(..., entries=1024, ...)
 +    else:
@@ -359,10 +359,10 @@ Desktop: 3MB gpfifo area for 0x10000 entries per FIFO. Tegra: 64KB for 1024 entr
 
 1024 entries per FIFO on Tegra (matching the gpfifo_area size). Offset calculation ensures compute and DMA FIFOs don't overlap: DMA starts at `1024*8 + 0x1000` (ring size + page padding).
 
-#### 10e. `_tegra_signal` flag set (line 969)
+#### 10e. `_nvgpu_signal` flag set (line 969)
 
 ```python
-+    if self.is_tegra(): NVComputeQueue._tegra_signal = True
++    if self.is_nvgpu(): NVComputeQueue._nvgpu_signal = True
 ```
 
 Activates pushbuffer-based signalling for all compute queues. Must happen before any queue usage.
@@ -371,7 +371,7 @@ Activates pushbuffer-based signalling for all compute queues. Must happen before
 
 ```python
 -    self.pma_enabled = PMA.value > 0 and PROFILE >= 1
-+    self.pma_enabled = PMA.value > 0 and PROFILE >= 1 and not self.is_tegra()
++    self.pma_enabled = PMA.value > 0 and PROFILE >= 1 and not self.is_nvgpu()
 ```
 
 PMA (Performance Monitoring Allocation) requires desktop RM control commands that don't exist on Tegra. Disabling prevents a crash in `_prof_init()`.
@@ -380,7 +380,7 @@ PMA (Performance Monitoring Allocation) requires desktop RM control commands tha
 
 ```python
 -    self.shared_mem_window, self.local_mem_window = 0x729400000000, 0x729300000000
-+    if self.is_tegra(): self.shared_mem_window, self.local_mem_window = 0xFE00000000, 0xFD00000000
++    if self.is_nvgpu(): self.shared_mem_window, self.local_mem_window = 0xFE00000000, 0xFD00000000
 +    else: self.shared_mem_window, self.local_mem_window = 0x729400000000, 0x729300000000
 ```
 
@@ -398,7 +398,7 @@ Desktop uses 48-bit VA addresses. Tegra uses 40-bit VA (limited by nvgpu address
 #### 10i. `on_device_hang` Tegra early exit (line 1075)
 
 ```python
-+    if self.is_tegra(): raise RuntimeError("GPU hang detected on Tegra device")
++    if self.is_nvgpu(): raise RuntimeError("GPU hang detected on Tegra device")
 ```
 
 The desktop error reporting path uses `NV83DE_CTRL_CMD_DEBUG_READ_ALL_SM_ERROR_STATES` to read per-SM error states from the debugger RM object. Tegra doesn't expose the debugger interface. Early exit with a clear error message instead of crashing on a missing RM control call.
@@ -453,8 +453,8 @@ These were deliberately excluded to keep this PR focused:
 | Risk | Severity | Mitigation |
 |---|---|---|
 | Import `fcntl` breaks non-Linux | None | `assert sys.platform != 'win32'` on line 2 already guards. `fcntl` is stdlib on all POSIX. |
-| `_select_iface` ordering change | Low | TegraIface raises `FileNotFoundError` immediately on non-Tegra systems. Fast fail, no side effects. |
-| `NVComputeQueue._tegra_signal` is ClassVar | Low | Set once during device init. If multiple devices exist (impossible on Tegra, single iGPU), would affect all queues. Acceptable since multi-device Tegra doesn't exist. |
+| `_select_iface` ordering change | Low | NVGPUIface raises `FileNotFoundError` immediately on non-Tegra systems. Fast fail, no side effects. |
+| `NVComputeQueue._nvgpu_signal` is ClassVar | Low | Set once during device init. If multiple devices exist (impossible on Tegra, single iGPU), would affect all queues. Acceptable since multi-device Tegra doesn't exist. |
 | `synchronize()` before SLM realloc | Low (positive) | General correctness fix. Adds a sync point but only when `slm_per_thread` needs to grow, which is rare (typically once at model load). |
 | sz.py line count +292 | Medium | Significant addition. Justified by adding an entirely new hardware platform. Maintainers may want to see this offset by removing code elsewhere. |
 | Struct definitions hardcoded | Medium | If nvgpu kernel headers change in future JetPack versions, structs need manual update. Could be auto-generated from headers in the future, but current approach matches tinygrad's style (see `nv_gpu.py` autogen). |
@@ -464,19 +464,19 @@ These were deliberately excluded to keep this PR focused:
 ## Recommended PR Description for tinygrad
 
 ```
-runtime/ops_nv: add TegraIface for Jetson Orin (nvgpu/nvmap)
+runtime/ops_nv: add NVGPUIface for Jetson Orin (nvgpu/nvmap)
 
 Adds NV=1 support for NVIDIA Jetson AGX Orin and other Tegra SoCs
 using the nvgpu + nvmap kernel drivers (JetPack 6).
 
-New `TegraIface` implements `HCQInterface` by translating RM calls to
+New `NVGPUIface` implements `HCQInterface` by translating RM calls to
 nvgpu ioctls. Unified memory allows direct CPU↔GPU memmove without DMA
 staging. Tested on Jetson AGX Orin 64GB (SM 8.7, ga10b) with JetPack 6.
 
 Changes:
-- TegraIface class (~200 lines) with ioctl structs and helpers
+- NVGPUIface class (~200 lines) with ioctl structs and helpers
 - NVAllocator: direct _copyin/_copyout for unified memory
-- NVComputeQueue: _tegra_signal flag for pushbuffer signalling
+- NVComputeQueue: _nvgpu_signal flag for pushbuffer signalling
 - NVDevice: Tegra detection, 40-bit VA windows, gpfifo sizing
 - Fix: synchronize() before shader_local_mem realloc (all backends)
 ```

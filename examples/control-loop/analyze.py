@@ -213,7 +213,7 @@ def generate_report(all_stats, outpath, duration):
 
     | Framework | Description |
     |-----------|-------------|
-    | tinygrad NV=1 | Direct GPU command queue via TegraIface (custom Orin port) |
+    | tinygrad NV=1 | Direct GPU command queue via NVGPUIface (custom Orin port) |
     | pytorch_eager | Standard PyTorch CUDA forward pass |
     | pytorch_graph | PyTorch with CUDA Graph capture + replay |
 

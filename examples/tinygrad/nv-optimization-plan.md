@@ -1,6 +1,6 @@
 # NV Backend Optimization Plan — Jetson Orin AGX 64GB
 
-**Goal:** Make `NV=1` (TegraIface/HCQ) decisively faster than `CUDA=1` on real LLM inference, and unblock quantized model support.
+**Goal:** Make `NV=1` (NVGPUIface/HCQ) decisively faster than `CUDA=1` on real LLM inference, and unblock quantized model support.
 
 **Device:** Jetson Orin AGX 64GB, JetPack 6, L4T r36.4.4, ga10b iGPU, SM 8.7, 64 GB LPDDR5 (~204 GB/s theoretical)
 
@@ -99,34 +99,34 @@ nix develop -c bash -c 'cd tinygrad && NV=1 python3 examples/llama3.py --size 1B
 
 ---
 
-### P1 — ✅ DONE: Enable Huge Pages in TegraIface (Allocation Alignment)
+### P1 — ✅ DONE: Enable Huge Pages in NVGPUIface (Allocation Alignment)
 
 **Status:** Implemented in commit `a50a60925`. Uses 2MB `alloc_align` for allocations ≥ 8MB (nvmap physical contiguity + SMMU TLB improvement). Note: the GPU page table `page_size` remains 4KB on ga10b (big_page_size=0), but the nvmap allocation alignment is increased to improve physical contiguity.
 
 ~~**Impact:** Reduce TLB misses for large allocations, improving memory bandwidth.~~
 
-**Original analysis (kept for reference):** `TegraIface.alloc()` hardcodes `page_size = mmap.PAGESIZE` (4 KB) for all allocations. The desktop `NVKIface.alloc()` uses 2 MB huge pages for allocations ≥ 8 MB:
+**Original analysis (kept for reference):** `NVGPUIface.alloc()` hardcodes `page_size = mmap.PAGESIZE` (4 KB) for all allocations. The desktop `NVKIface.alloc()` uses 2 MB huge pages for allocations ≥ 8 MB:
 
 ```python
 # NVKIface.alloc() (ops_nv.py ~L494) — does this:
 page_size = (2 << 20) if size >= (8 << 20) else mmap.PAGESIZE
 
-# TegraIface.alloc() (ops_nv.py ~L1166) — always does:
+# NVGPUIface.alloc() (ops_nv.py ~L1166) — always does:
 page_size = mmap.PAGESIZE  # 4 KB, always
 ```
 
 For a 1B parameter model with ~4.9 GB of weight tensors, that's **1.2 million 4KB pages** vs **2,450 huge pages**. The TLB on SM 8.7 has ~32 entries per SM — with 4KB pages, nearly every weight access is a TLB miss.
 
-**Fix:** Mirror NVKIface's logic in TegraIface:
+**Fix:** Mirror NVKIface's logic in NVGPUIface:
 
 ```python
-# In TegraIface.alloc():
+# In NVGPUIface.alloc():
 page_size = (2 << 20) if size >= (8 << 20) else mmap.PAGESIZE
 ```
 
 Also need to verify that `nvgpu_as_map_buffer_ex` and `nvmap` support 2MB pages on Tegra — check `_NVGPU_AS_MAP_BUFFER_FLAGS_LARGE_PAGES` flag.
 
-**Code location:** `tinygrad/runtime/ops_nv.py` line ~1166, `TegraIface.alloc()`
+**Code location:** `tinygrad/runtime/ops_nv.py` line ~1166, `NVGPUIface.alloc()`
 
 **Expected impact:** 10-30% improvement on memory-bandwidth-bound workloads (which includes all batch=1 LLM decode).
 
@@ -211,17 +211,17 @@ Without matvec, all matmul kernels fell through to the generic `GROUPTOP(16)` he
 
 ---
 
-### P5 — LOW: Advanced TegraIface Optimizations
+### P5 — LOW: Advanced NVGPUIface Optimizations
 
 These are smaller optimizations identified in the codebase:
 
 | #   | Optimization                          | Code Location                                     | Expected Impact                                                                                                                                           |
 | --- | ------------------------------------- | ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | **Remove `_tegra_signal` workaround** | `ops_nv.py` L148-149, L183-193, L1329             | Enables QMD chaining for lower dispatch overhead. Requires fixing the QMD reuse race at the scheduler level instead of the current pushbuffer workaround. |
+| 1   | **Remove `_nvgpu_signal` workaround** | `ops_nv.py` L148-149, L183-193, L1329             | Enables QMD chaining for lower dispatch overhead. Requires fixing the QMD reuse race at the scheduler level instead of the current pushbuffer workaround. |
 | 2   | **GPFIFO entry count tuning**         | `NVDevice._new_gpu_fifo()` — `tegra_entries=1024` | Try 2048/4096 entries to reduce ring wrap overhead                                                                                                        |
 | 3   | **Doorbell write coalescing**         | `NVCommandQueue._submit_to_gpfifo()`              | Batch N GPFIFO entries, single doorbell write                                                                                                             |
 | 4   | **QMD field tuning**                  | `NVComputeQueue.exec()`                           | Compare QMD fields against CUDA's QMD for same kernel                                                                                                     |
-| 5   | **VA recycling**                      | `TegraIface` — `_alloc_gpu_vaddr` not implemented | Prevent VA space exhaustion in long-running workloads                                                                                                     |
+| 5   | **VA recycling**                      | `NVGPUIface` — `_alloc_gpu_vaddr` not implemented | Prevent VA space exhaustion in long-running workloads                                                                                                     |
 
 ---
 
@@ -280,7 +280,7 @@ Softmax currently executes as 3 separate kernels. Fusing into 1 would reduce mem
 
 | File                                       | What                                           | Key Lines                                                             |
 | ------------------------------------------ | ---------------------------------------------- | --------------------------------------------------------------------- |
-| `tinygrad/tinygrad/runtime/ops_nv.py`      | NV backend (TegraIface, NVDevice, NVAllocator) | L1155-1220 (alloc), L148-193 (tegra_signal), L343-362 (direct memcpy) |
+| `tinygrad/tinygrad/runtime/ops_nv.py`      | NV backend (NVGPUIface, NVDevice, NVAllocator) | L1155-1220 (alloc), L148-193 (tegra_signal), L343-362 (direct memcpy) |
 | `tinygrad/tinygrad/renderer/ptx.py`        | PTX code generation                            | L107-119 (vectorized load/store emission)                             |
 | `tinygrad/tinygrad/nn/state.py`            | GGUF loading / dequantization                  | L325-342 (Q6_K/Q4_K block layout)                                     |
 | `tinygrad/tinygrad/runtime/support/hcq.py` | HCQ framework (signals, queues, kernargs)      | L361 (kernargs_size), L382-383 (BumpAllocator)                        |

@@ -60,7 +60,7 @@ The desktop NV backend avoids this by placing windows at `0x729300000000` / `0x7
 After creating the GPU address space, reserve 1 GB VA ranges at both window addresses using `NVGPU_AS_IOCTL_ALLOC_SPACE` with `FIXED_OFFSET`:
 
 ```python
-# In TegraIface.rm_alloc(), after ALLOC_AS:
+# In NVGPUIface.rm_alloc(), after ALLOC_AS:
 for window_va in [0xFD00000000, 0xFE00000000]:
     rsv = _nvgpu_as_alloc_space_args()
     rsv.pages = 0x40000000 // mmap.PAGESIZE  # 1GB

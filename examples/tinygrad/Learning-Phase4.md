@@ -1,8 +1,8 @@
-# Learning-Phase4.md — TegraIface Integration
+# Learning-Phase4.md — NVGPUIface Integration
 
 ## Summary
 
-Phase 4 integrated all knowledge from Phases 1-3 into a working `TegraIface` class in tinygrad's `ops_nv.py`. The class translates tinygrad's HCQ (Hardware Command Queue) API from NVIDIA's desktop RM/NVK driver model to Jetson's nvgpu+nvmap driver model. After fixing a critical kernel constraint around GPFIFO buffer sizing, `NV=1` tinygrad works end-to-end on Orin AGX 64GB.
+Phase 4 integrated all knowledge from Phases 1-3 into a working `NVGPUIface` class in tinygrad's `ops_nv.py`. The class translates tinygrad's HCQ (Hardware Command Queue) API from NVIDIA's desktop RM/NVK driver model to Jetson's nvgpu+nvmap driver model. After fixing a critical kernel constraint around GPFIFO buffer sizing, `NV=1` tinygrad works end-to-end on Orin AGX 64GB.
 
 ## Key Lesson: One Buffer Size Brought Down the Whole System
 
@@ -16,9 +16,9 @@ When tinygrad's 3MB gpfifo_area dmabuf was passed to SETUP_BIND, the kernel mapp
 
 The fix: create per-channel small dedicated nvmap buffers (entries*8 bytes for gpfifo ring, 4KB for userd) and MAP_FIXED overlay them at the correct positions within the original gpfifo_area CPU mmap.
 
-## What TegraIface Translates
+## What NVGPUIface Translates
 
-tinygrad's NV backend uses NVIDIA's Resource Manager (RM) API. TegraIface translates each RM concept to its nvgpu equivalent:
+tinygrad's NV backend uses NVIDIA's Resource Manager (RM) API. NVGPUIface translates each RM concept to its nvgpu equivalent:
 
 ### rm_alloc translations
 | RM class | nvgpu equivalent | Notes |
@@ -57,7 +57,7 @@ Identical on both paths once the channel is set up:
 
 ## Channel Setup Pipeline
 
-The most complex part of TegraIface is the channel setup, which requires 6 ioctls in exact order:
+The most complex part of NVGPUIface is the channel setup, which requires 6 ioctls in exact order:
 
 ```
 OPEN_CHANNEL → AS_BIND → TSG_BIND → WDT_DISABLE → SETUP_BIND → ALLOC_OBJ_CTX
@@ -128,11 +128,11 @@ Derived values:
 
 - GPT-2 inference (not tested yet, may need local memory / shader features)
 - Video decode path (viddec_class is None on nvgpu)
-- PMA profiling (disabled on Tegra: `self.pma_enabled = PMA.value > 0 and PROFILE >= 1 and not self.is_tegra()`)
+- PMA profiling (disabled on Tegra: `self.pma_enabled = PMA.value > 0 and PROFILE >= 1 and not self.is_nvgpu()`)
 
 ## Upstream Considerations
 
-To upstream TegraIface to tinygrad:
+To upstream NVGPUIface to tinygrad:
 1. The code is self-contained — it's an additional `Iface` class alongside NVKIface and PCIIface
 2. The ctypes struct definitions should be auto-generated from nvgpu headers (currently hand-written)
 3. Detection is clean: `os.path.exists("/dev/nvgpu/igpu0/ctrl")`

@@ -348,7 +348,7 @@ The TRT comparison illustrates the memory-bound → compute-bound transition per
 | **Attention / small transformers** | Tiny transformers (1-4 layers, 64-256 dim) for sequence modeling | Multi-head attention = many small GEMMs; dispatch overhead accumulates |
 | **Recurrent policies (GRU/LSTM)** | 64-128 hidden GRU = ~50K params, fits sweet spot | Sequential dependency limits parallelism |
 | **Multi-model pipelines** | Sensor filter → policy → safety checker in one graph | `export_graph.py` needs multi-graph support |
-| **Tinygrad upstream contribution** | Merge Tegra optimizations (TegraIface, matvec fix) to tinygrad | Requires conforming to tinygrad code review standards |
+| **Tinygrad upstream contribution** | Merge Tegra optimizations (NVGPUIface, matvec fix) to tinygrad | Requires conforming to tinygrad code review standards |
 
 ### 7c. Long-Term (Speculative)
 

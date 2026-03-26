@@ -1,6 +1,6 @@
 # NV Backend Optimization — Handoff Prompt for Next Agent
 
-You are continuing work on the tinygrad NV backend (TegraIface/HCQ) on a **Jetson Orin AGX 64GB** (JetPack 6, L4T r36.4.4, ga10b iGPU, SM 8.7, CUDA 12.6, 64 GB LPDDR5). The NV backend bypasses the CUDA driver API and talks directly to `/dev/nvgpu/igpu0/ctrl` and `/dev/nvmap` kernel interfaces.
+You are continuing work on the tinygrad NV backend (NVGPUIface/HCQ) on a **Jetson Orin AGX 64GB** (JetPack 6, L4T r36.4.4, ga10b iGPU, SM 8.7, CUDA 12.6, 64 GB LPDDR5). The NV backend bypasses the CUDA driver API and talks directly to `/dev/nvgpu/igpu0/ctrl` and `/dev/nvmap` kernel interfaces.
 
 ## What's Already Done
 
@@ -126,11 +126,11 @@ llama-cli -m /home/agent/.cache/tinygrad/downloads/llama3-1b-instruct/Llama-3.2-
   -p "What is the answer to life" -n 20 --n-gpu-layers 99
 ```
 
-### Task 6: Advanced TegraIface optimizations (P5)
+### Task 6: Advanced NVGPUIface optimizations (P5)
 
 If kernel codegen is the bottleneck (not dispatch), these won't help much. But if profiling shows dispatch overhead:
 
-1. **Remove `_tegra_signal` workaround** — enables QMD chaining, reduces per-kernel overhead
+1. **Remove `_nvgpu_signal` workaround** — enables QMD chaining, reduces per-kernel overhead
 2. **GPFIFO tuning** — try 2048/4096 entries
 3. **Doorbell coalescing** — batch multiple submits, single doorbell write
 
@@ -152,7 +152,7 @@ cd tinygrad   # The tinygrad source tree
 
 | File | What |
 |------|------|
-| `tinygrad/runtime/ops_nv.py` | NV backend — TegraIface (~L780), NVDevice (~L1300+), NVAllocator (~L344), GPFifo submission |
+| `tinygrad/runtime/ops_nv.py` | NV backend — NVGPUIface (~L780), NVDevice (~L1300+), NVAllocator (~L344), GPFifo submission |
 | `tinygrad/runtime/support/hcq.py` | HCQ framework — queues, signals, kernargs, `HCQProgram.__call__` dispatch loop |
 | `tinygrad/renderer/ptx.py` | PTX code generation (vectorized loads, register allocation) |
 | `tinygrad/nn/state.py` | GGUF model loading, Q6_K/Q4_K dequantization |
@@ -163,7 +163,7 @@ cd tinygrad   # The tinygrad source tree
 ## Important Constraints
 
 - **The tinygrad repo is upstream code** — keep patches minimal and clean for eventual contribution
-- **The `_tegra_signal` workaround is required for correctness** — don't remove it without fixing the underlying QMD reuse race
+- **The `_nvgpu_signal` workaround is required for correctness** — don't remove it without fixing the underlying QMD reuse race
 - **The `_ensure_has_local_memory` synchronize is required** — prevents use-after-free of shader_local_mem during realloc
 - **The VA window reservation is required** — without it, large workloads crash
 - **ga10b does NOT support big pages** (`big_page_size=0`, `available_big_page_sizes=0x0`) — GPU page table is always 4KB. The 2MB alloc_align only improves nvmap physical contiguity, not GPU MMU page size.

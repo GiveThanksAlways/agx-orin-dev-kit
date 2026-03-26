@@ -95,7 +95,7 @@ path. No copies needed.
 let mut engine = Engine::new_managed(&opts)?;
 ```
 
-This is the same IO_COHERENCE technique used by tinygrad's `TegraIface` to
+This is the same IO_COHERENCE technique used by tinygrad's `NVGPUIface` to
 achieve 143% of llama.cpp performance on the same hardware. The SMMU provides
 hardware cache coherency between CPU and GPU, so reads/writes are immediately
 visible to both without explicit synchronization.

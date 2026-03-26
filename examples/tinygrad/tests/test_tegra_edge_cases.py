@@ -2,7 +2,7 @@
 """
 B4: Tegra Edge-Case Tests for NV backend on Jetson Orin AGX 64GB.
 
-Tests edge cases specific to the TegraIface nvgpu/nvmap backend.
+Tests edge cases specific to the NVGPUIface nvgpu/nvmap backend.
 Run with: NV=1 python3 -m pytest tests/test_tegra_edge_cases.py -v --tb=short
 """
 import unittest, os, sys, time, gc
@@ -45,7 +45,7 @@ class TestTegraEdgeCases(unittest.TestCase):
     # --- VA / Memory Tests ---
 
     def test_40bit_va_boundary(self):
-        """All GPU VAs must be < 2^40 (TegraIface uses va_range_end = (1<<40) - PDE_SIZE)."""
+        """All GPU VAs must be < 2^40 (NVGPUIface uses va_range_end = (1<<40) - PDE_SIZE)."""
         VA_LIMIT = 1 << 40
         tensors = []
         for size_mb in [1, 4, 16, 64]:

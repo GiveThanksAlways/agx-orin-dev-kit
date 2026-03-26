@@ -27,9 +27,9 @@ This is NOT "build a custom GPU runtime from scratch." This is "take the ~500 li
 
 | Component                             | Why it stays in Python                                              |
 | ------------------------------------- | ------------------------------------------------------------------- |
-| `TegraIface.__init__`                 | Runs once. Opens `/dev/nvgpu/igpu0/ctrl`, `/dev/nvmap`. ~200 lines. |
-| `TegraIface.alloc()`                  | Runs once per buffer. `nvmap` create/alloc/map ioctls.              |
-| `TegraIface.rm_alloc()`               | Runs once. Creates address space, TSG, channels, subcontexts.       |
+| `NVGPUIface.__init__`                 | Runs once. Opens `/dev/nvgpu/igpu0/ctrl`, `/dev/nvmap`. ~200 lines. |
+| `NVGPUIface.alloc()`                  | Runs once per buffer. `nvmap` create/alloc/map ioctls.              |
+| `NVGPUIface.rm_alloc()`               | Runs once. Creates address space, TSG, channels, subcontexts.       |
 | Channel setup (`NVGPU_CH_SETUP_BIND`) | Runs once. Configures GPFifo ring, userd page.                      |
 | `@TinyJit` capture phase              | Runs during warmup. Traces Python model → builds command queue.     |
 | BEAM kernel optimization              | Runs during warmup. Searches for optimal GPU kernel configurations. |
@@ -89,7 +89,7 @@ At startup, the C/Rust runtime needs handles to 5 memory regions. These can eith
 ```c
 // Python exports these via mmap'd shared memory or config file:
 typedef struct {
-    // GPU buffers (already mmap'd by TegraIface.alloc, CPU-accessible on Tegra)
+    // GPU buffers (already mmap'd by NVGPUIface.alloc, CPU-accessible on Tegra)
     void     *input_buf;        // GPU input buffer CPU address (from HCQBuffer.cpu_view().addr)
     void     *output_buf;       // GPU output buffer CPU address
     size_t    input_size;       // e.g. 12 * sizeof(float16) = 24 bytes
@@ -126,7 +126,7 @@ typedef struct {
 
 **Option B: C reimplements ioctls (full standalone)**
 
-This requires reimplementing ~80 lines of ioctl calls from `tegradev.py`. See Section 5 for the full ioctl list.
+This requires reimplementing ~80 lines of ioctl calls from `nvgpudev.py`. See Section 5 for the full ioctl list.
 
 ### 3b. The Core Hot Path Loop (C)
 
@@ -270,7 +270,7 @@ impl HotPathConfig {
     /// Run one control loop iteration: sensor → GPU → action
     ///
     /// # Safety
-    /// All pointers in config must be valid mmap'd addresses from TegraIface setup.
+    /// All pointers in config must be valid mmap'd addresses from NVGPUIface setup.
     pub unsafe fn run_iteration(
         &mut self,
         sensor_data: &[u8],
@@ -469,7 +469,7 @@ This gives you the C dispatch speed (~30-50 µs for GPU) while keeping the Pytho
 
 ## 5. Full Tegra ioctl Reference (for Standalone C Runtime)
 
-If you want a fully standalone C binary (no Python at all), here are all the ioctls needed, extracted from `tegradev.py`:
+If you want a fully standalone C binary (no Python at all), here are all the ioctls needed, extracted from `nvgpudev.py`:
 
 ### 5a. Device Initialization
 
@@ -714,7 +714,7 @@ in hot-path
 
 | Step | Task                                                            | Verification                           |
 | ---- | --------------------------------------------------------------- | -------------------------------------- |
-| 3.1  | Implement `tegradev_init()` in C (Section 5)                    | Opens devices, creates channel         |
+| 3.1  | Implement `nvgpudev_init()` in C (Section 5)                    | Opens devices, creates channel         |
 | 3.2  | Implement `tegra_alloc()` in C                                  | Allocates GPU buffers with CPU mapping |
 | 3.3  | Load pre-compiled GPU kernel binary (from tinygrad BEAM output) | Kernel executes correctly              |
 | 3.4  | Full standalone benchmark                                       | Same results as Python, <50 µs         |

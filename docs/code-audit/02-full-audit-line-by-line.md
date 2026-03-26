@@ -4,9 +4,9 @@ Every line of every changed file in the PR, annotated. Six files total (plus the
 
 ---
 
-## File 1: `tinygrad/runtime/support/nv/tegradev.py` (236 lines, new)
+## File 1: `tinygrad/runtime/support/nv/nvgpudev.py` (236 lines, new)
 
-This is the core of the PR. TegraIface translates tinygrad's RM-style API to nvgpu/nvmap ioctls.
+This is the core of the PR. NVGPUIface translates tinygrad's RM-style API to nvgpu/nvmap ioctls.
 
 ### Lines 1–7: Imports
 
@@ -25,8 +25,8 @@ from tinygrad.helpers import round_up, to_mv
 - `contextlib` — `suppress()` in cleanup paths (free, device_fini).
 - `fcntl` — raw `ioctl()` for `_NVMAP_FREE`, which takes a bare integer argument rather than a struct.
 - `mmap` — `PAGESIZE`, `PROT_READ|PROT_WRITE`, `MAP_SHARED` constants.
-- `dataclass` — `TegraMem` metadata struct.
-- `nv_570 as nv_gpu` — RM class constants and control command IDs. TegraIface receives these from `ops_nv.py` (which speaks RM) and maps them to nvgpu equivalents. Using `nv_570` because tinygrad defaults to it; the constants TegraIface uses (NV01_DEVICE_0, AMPERE_COMPUTE_B, etc.) are identical in nv_570 and nv_580.
+- `dataclass` — `NVGPUMem` metadata struct.
+- `nv_570 as nv_gpu` — RM class constants and control command IDs. NVGPUIface receives these from `ops_nv.py` (which speaks RM) and maps them to nvgpu equivalents. Using `nv_570` because tinygrad defaults to it; the constants NVGPUIface uses (NV01_DEVICE_0, AMPERE_COMPUTE_B, etc.) are identical in nv_570 and nv_580.
 - `tegra_36 as tegra` — Tegra-specific structs and ioctl callables from L4T r36.4.4 headers.
 - `HCQBuffer` — return type of `alloc()`.
 - `MMIOInterface` — wraps an mmap'd region for register-style reads/writes.
@@ -65,11 +65,11 @@ Three ioctls in sequence:
 
 Returns `(handle, dmabuf_fd)`. Called 3 times total: once in `alloc()` for user buffers, twice in `rm_alloc()` for per-channel ring and USERD dmabufs.
 
-### Lines 17–24: `TegraMem` Dataclass
+### Lines 17–24: `NVGPUMem` Dataclass
 
 ```python
 @dataclass(eq=False)
-class TegraMem:
+class NVGPUMem:
   handle: int = 0
   dmabuf_fd: int = -1
   gpu_va: int = 0
@@ -85,14 +85,14 @@ Metadata attached to every allocation. Stored in `HCQBuffer.meta`.
 - `gpu_va` — GPU virtual address assigned by `MAP_BUFFER_EX`.
 - `size` — allocation size in bytes.
 - `cpu_addr` — CPU mmap address.
-- `hMemory` — synthetic RM handle. `ops_nv.py` passes `gpfifo_area.meta.hMemory` as `hObjectBuffer` in channel alloc params. TegraIface looks this up in `rm_alloc` to find the gpfifo_area allocation.
+- `hMemory` — synthetic RM handle. `ops_nv.py` passes `gpfifo_area.meta.hMemory` as `hObjectBuffer` in channel alloc params. NVGPUIface looks this up in `rm_alloc` to find the gpfifo_area allocation.
 
 `eq=False` — prevents dataclass from generating `__eq__` based on field values. We use `meta in self._allocs` which needs identity comparison (object `is` check), not value comparison.
 
-### Lines 26–52: `TegraIface.__init__`
+### Lines 26–52: `NVGPUIface.__init__`
 
 ```python
-class TegraIface:
+class NVGPUIface:
   _nvmap_fd, _ctrl_fd, _gpu_info = -1, -1, None
 ```
 
@@ -100,24 +100,24 @@ Class-level singletons. There's one iGPU on the SoC — nvmap and ctrl are globa
 
 ```python
   def __init__(self, dev, device_id):
-    if device_id != 0: raise RuntimeError("TegraIface only supports device 0 (single iGPU)")
-    if TegraIface._gpu_info is None:
+    if device_id != 0: raise RuntimeError("NVGPUIface only supports device 0 (single iGPU)")
+    if NVGPUIface._gpu_info is None:
       if not os.path.exists("/dev/nvgpu/igpu0/ctrl"): raise FileNotFoundError("/dev/nvgpu/igpu0/ctrl")
-      TegraIface._nvmap_fd = os.open("/dev/nvmap", os.O_RDWR | os.O_SYNC)
-      TegraIface._ctrl_fd = os.open("/dev/nvgpu/igpu0/ctrl", os.O_RDWR)
+      NVGPUIface._nvmap_fd = os.open("/dev/nvmap", os.O_RDWR | os.O_SYNC)
+      NVGPUIface._ctrl_fd = os.open("/dev/nvgpu/igpu0/ctrl", os.O_RDWR)
       tegra_gpu_info = tegra.struct_nvgpu_gpu_characteristics()
-      tegra.NVGPU_GPU_IOCTL_GET_CHARACTERISTICS(TegraIface._ctrl_fd,
+      tegra.NVGPU_GPU_IOCTL_GET_CHARACTERISTICS(NVGPUIface._ctrl_fd,
         gpu_characteristics_buf_size=ctypes.sizeof(tegra_gpu_info), gpu_characteristics_buf_addr=ctypes.addressof(tegra_gpu_info))
-      TegraIface._gpu_info = tegra_gpu_info
+      NVGPUIface._gpu_info = tegra_gpu_info
 ```
 
-First init opens device files and queries GPU characteristics. The `FileNotFoundError` is what makes `_select_iface` skip TegraIface on desktop — no `/dev/nvgpu/igpu0/ctrl` there. `O_SYNC` on nvmap is standard for memory allocator device files (ensures write ordering). `O_CLOEXEC` on both fds prevents leaking them to child processes. `GET_CHARACTERISTICS` fills a 328-byte struct with GPU topology: class IDs, GPC/TPC counts, SM version, warp counts, VA bit width.
+First init opens device files and queries GPU characteristics. The `FileNotFoundError` is what makes `_select_iface` skip NVGPUIface on desktop — no `/dev/nvgpu/igpu0/ctrl` there. `O_SYNC` on nvmap is standard for memory allocator device files (ensures write ordering). `O_CLOEXEC` on both fds prevents leaking them to child processes. `GET_CHARACTERISTICS` fills a 328-byte struct with GPU topology: class IDs, GPC/TPC counts, SM version, warp counts, VA bit width.
 
 Note: the kwargs must be `gpu_characteristics_buf_size` / `gpu_characteristics_buf_addr` — these are the autogenerated field names in `struct_nvgpu_gpu_get_characteristics_args`. ctypes silently ignores unknown kwargs, so using the shorter pre-autogen names (`buf_size`, `buf_addr`) compiles but sends zeros to the kernel.
 
 ```python
     self.dev, self.device_id = dev, device_id
-    tegra_gpu_info = TegraIface._gpu_info
+    tegra_gpu_info = NVGPUIface._gpu_info
     self.compute_class, self.gpfifo_class, self.dma_class = tegra_gpu_info.compute_class, tegra_gpu_info.gpfifo_class, tegra_gpu_info.dma_copy_class
     self.viddec_class = None
     self._handle_cnt = 0x10000
@@ -126,7 +126,7 @@ Note: the kwargs must be `gpu_characteristics_buf_size` / `gpu_characteristics_b
     self._ws_tokens: dict[int, int] = {}
     self._ch_bufs: dict[int, tuple[int, int, int, int]] = {}
     self.root, self.gpu_instance = self._next_handle(), 0
-    self._allocs: list[TegraMem] = []
+    self._allocs: list[NVGPUMem] = []
 ```
 
 Instance state:
@@ -138,7 +138,7 @@ Instance state:
 - `_ws_tokens` — maps synthetic RM handle → work_submit_token (doorbell value).
 - `_ch_bufs` — maps synthetic RM handle → (ring_nvmap_h, ring_fd, userd_nvmap_h, userd_fd) for cleanup.
 - `root`, `gpu_instance` — synthetic root handle and GPU instance (always 0 for single iGPU).
-- `_allocs` — tracks all TegraMem objects for gpfifo_area lookup.
+- `_allocs` — tracks all NVGPUMem objects for gpfifo_area lookup.
 
 ### Lines 54–56: `_next_handle`
 
@@ -152,7 +152,7 @@ Returns a monotonically increasing integer. Used wherever `ops_nv.py` expects an
 
 ### Lines 58–116: `rm_alloc`
 
-This is the translation layer. `ops_nv.py` calls `rm_alloc(parent, class, params)` expecting RM behavior. TegraIface dispatches on the class ID:
+This is the translation layer. `ops_nv.py` calls `rm_alloc(parent, class, params)` expecting RM behavior. NVGPUIface dispatches on the class ID:
 
 **Lines 61–63: No-op RM classes**
 
@@ -227,7 +227,7 @@ Extracts parameters from the RM-style `NV_CHANNELGPFIFO_ALLOCATION_PARAMETERS` t
 
 ```python
       gpfifo_area_mem = next((m for m in self._allocs if m.hMemory == gpfifo_buf_handle), None)
-      if gpfifo_area_mem is None: raise RuntimeError(f"TegraIface: gpfifo_area alloc not found for handle {gpfifo_buf_handle}")
+      if gpfifo_area_mem is None: raise RuntimeError(f"NVGPUIface: gpfifo_area alloc not found for handle {gpfifo_buf_handle}")
       ring_sz = gpfifo_entries * 8
 ```
 
@@ -271,7 +271,7 @@ Store channel state for later use (rm_control GET_WORK_SUBMIT_TOKEN) and cleanup
 ```python
     if clss in (self.compute_class, nv_gpu.AMPERE_COMPUTE_B, self.dma_class, nv_gpu.AMPERE_DMA_COPY_B):
       ch_fd = self._ch_fds.get(parent, -1)
-      if ch_fd == -1: raise RuntimeError(f"TegraIface: no channel fd for handle {parent}")
+      if ch_fd == -1: raise RuntimeError(f"NVGPUIface: no channel fd for handle {parent}")
       obj_cls = self.compute_class if clss in (self.compute_class, nv_gpu.AMPERE_COMPUTE_B) else self.dma_class
       tegra.NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX(ch_fd, class_num=obj_cls)
       return handle
@@ -318,7 +318,7 @@ Returns the doorbell token saved during `SETUP_BIND`. `ops_nv.py` calls this aft
 
 ```python
     if cmd == nv_gpu.NV2080_CTRL_CMD_GR_GET_INFO:
-      tegra_gpu_info = TegraIface._gpu_info
+      tegra_gpu_info = NVGPUIface._gpu_info
       assert tegra_gpu_info is not None
       info_map = {
         nv_gpu.NV2080_CTRL_GR_INFO_INDEX_LITTER_NUM_GPCS: tegra_gpu_info.num_gpc,
@@ -351,7 +351,7 @@ The loop iterates over the caller's info request list and fills in the data fiel
       return params
 ```
 
-`NVDevice.__init__` queries the class list to select NV driver version (nv_570 vs nv_580). It looks for the gpfifo class in the list. We report the 4 classes that TegraIface actually supports. `TURING_USERMODE_A` is needed because `ops_nv.py` checks for it to enable usermode doorbell support.
+`NVDevice.__init__` queries the class list to select NV driver version (nv_570 vs nv_580). It looks for the gpfifo class in the list. We report the 4 classes that NVGPUIface actually supports. `TURING_USERMODE_A` is needed because `ops_nv.py` checks for it to enable usermode doorbell support.
 
 First call with `numClasses=0` is a size query. Second call fills the array.
 
@@ -425,12 +425,12 @@ Maps the dmabuf into GPU VA. `compr_kind=-1` = no compression. The kernel return
 Tries to mmap at GPU VA address for CPU VA = GPU VA equality (helps debugging — addresses match in both spaces). MAP_FIXED requests the exact address. If it fails (the CPU VA is already taken), falls back to kernel-chosen address. This matches PCIIface's pattern.
 
 ```python
-    meta = TegraMem(handle=handle, dmabuf_fd=dmabuf_fd, gpu_va=gpu_va, size=size, cpu_addr=addr, hMemory=self._next_handle())
+    meta = NVGPUMem(handle=handle, dmabuf_fd=dmabuf_fd, gpu_va=gpu_va, size=size, cpu_addr=addr, hMemory=self._next_handle())
     self._allocs.append(meta)
     return HCQBuffer(va_addr=gpu_va, size=size, meta=meta, view=MMIOInterface(addr, size, fmt='B'), owner=self.dev)
 ```
 
-Wraps everything in an HCQBuffer with TegraMem metadata. Adds to `_allocs` for gpfifo_area lookup.
+Wraps everything in an HCQBuffer with NVGPUMem metadata. Adds to `_allocs` for gpfifo_area lookup.
 
 ### Lines 191–201: `free`
 
@@ -469,13 +469,13 @@ No-ops. `map` is for secondary mapping (not needed — Tegra buffers are already
       for fd in (ring_fd, userd_fd):
         with contextlib.suppress(OSError): os.close(fd)
       for h in (ring_nvmap_h, userd_nvmap_h):
-        with contextlib.suppress(OSError): fcntl.ioctl(TegraIface._nvmap_fd, _NVMAP_FREE, ctypes.c_int32(h).value)
+        with contextlib.suppress(OSError): fcntl.ioctl(NVGPUIface._nvmap_fd, _NVMAP_FREE, ctypes.c_int32(h).value)
     if self._tsg_fd >= 0: os.close(self._tsg_fd)
     if self._as_fd >= 0: os.close(self._as_fd)
     self._tsg_fd, self._as_fd = -1, -1
-    if TegraIface._ctrl_fd >= 0: os.close(TegraIface._ctrl_fd)
-    if TegraIface._nvmap_fd >= 0: os.close(TegraIface._nvmap_fd)
-    TegraIface._ctrl_fd, TegraIface._nvmap_fd, TegraIface._gpu_info = -1, -1, None
+    if NVGPUIface._ctrl_fd >= 0: os.close(NVGPUIface._ctrl_fd)
+    if NVGPUIface._nvmap_fd >= 0: os.close(NVGPUIface._nvmap_fd)
+    NVGPUIface._ctrl_fd, NVGPUIface._nvmap_fd, NVGPUIface._gpu_info = -1, -1, None
 ```
 
 Closes everything in dependency order: channels first (they reference the TSG and AS), then TSG, then AS, then ctrl, then nvmap. Per-channel dmabufs (ring_fd, userd_fd) and their nvmap handles are cleaned up too. Class-level singletons are reset so a future `__init__` would reopen from scratch.
@@ -492,7 +492,7 @@ This file is generated by the same `load()` mechanism as `nv_570.py`, `nv_580.py
 
 The 1798 lines include:
 
-- **~100 structs** (ctypes.Structure subclasses) — every `struct` from all 5 parsed headers. Struct names have a `struct_` prefix per autogen convention (e.g., `struct_nvgpu_gpu_characteristics`, `struct_nvgpu_as_map_buffer_ex_args`). Only ~20 are used by tegradev.py; the rest are included because the autogen pipeline emits everything.
+- **~100 structs** (ctypes.Structure subclasses) — every `struct` from all 5 parsed headers. Struct names have a `struct_` prefix per autogen convention (e.g., `struct_nvgpu_gpu_characteristics`, `struct_nvgpu_as_map_buffer_ex_args`). Only ~20 are used by nvgpudev.py; the rest are included because the autogen pipeline emits everything.
 - **~200 defines/constants** — all `#define` values that libclang can evaluate. Includes ioctl magic bytes, heap types, cache flags, channel bind flags.
 - **~30 ioctl callables** — generated from `_IOW`, `_IOWR`, `_IO` macros in the headers. Each becomes a Python callable that wraps `fcntl.ioctl()` with the correct struct.
 - **Skipped macros** — complex C macros (e.g., `NVGPU_CTXSW_FILTER_SET`, `NVGPU_NO_TIMEOUT`) that contain C syntax libclang can't evaluate as Python are emitted as comments. This is normal and matches other autogen files.
@@ -505,9 +505,9 @@ The 1798 lines include:
 - `amd_gpu.py` — 12,859 lines
 - `nv_570.py` / `nv_580.py` — ~24K lines each
 
-### Symbols Used by tegradev.py
+### Symbols Used by nvgpudev.py
 
-All 22 symbols referenced by tegradev.py are present:
+All 22 symbols referenced by nvgpudev.py are present:
 
 | Category | Symbols |
 |---------|---------|
@@ -590,20 +590,20 @@ The 5 headers passed to `load()` (nvgpu.h, nvgpu-ctrl.h, nvgpu-as.h, nvmap.h, nv
 
 All changes in the diff, in order:
 
-### Line 17: Import TegraIface
+### Line 17: Import NVGPUIface
 
 ```python
-from tinygrad.runtime.support.nv.tegradev import TegraIface
+from tinygrad.runtime.support.nv.nvgpudev import NVGPUIface
 ```
 
-Needed for `isinstance()` checks in `is_tegra()` and for `_select_iface()`. Zero runtime cost on desktop — the module loads (defining the class) but `TegraIface.__init__` only runs if selected.
+Needed for `isinstance()` checks in `is_nvgpu()` and for `_select_iface()`. Zero runtime cost on desktop — the module loads (defining the class) but `NVGPUIface.__init__` only runs if selected.
 
-### Lines 130–131: `_tegra_signal` class variable
+### Lines 130–131: `_nvgpu_signal` class variable
 
 ```python
 class NVComputeQueue(NVCommandQueue):
   # NOTE: Tegra SoC race: MMIO doorbell races CWD release payload patching (hidden by PCIe latency on desktop).
-  _tegra_signal = False
+  _nvgpu_signal = False
 ```
 
 Controls whether QMD inline release semaphores are used for signals. Defaults to `False` (desktop behavior). Set to `True` on Tegra at line 635.
@@ -613,12 +613,12 @@ Why a class variable? `NVComputeQueue` instances are created fresh for each GPU 
 ### Line 165: Signal path guard
 
 ```python
-    if self.active_qmd is not None and not NVComputeQueue._tegra_signal:
+    if self.active_qmd is not None and not NVComputeQueue._nvgpu_signal:
 ```
 
 **Was:** `if self.active_qmd is not None:`
 
-When `_tegra_signal` is True, this condition short-circuits to False, forcing all signals to fall through to the GPFIFO pushbuffer path (the `else` branch at line ~180 that uses `NVC56F_SEM_ADDR_LO` + `SEM_EXECUTE`). On desktop, `_tegra_signal` is False, so the condition evaluates the same as before.
+When `_nvgpu_signal` is True, this condition short-circuits to False, forcing all signals to fall through to the GPFIFO pushbuffer path (the `else` branch at line ~180 that uses `NVC56F_SEM_ADDR_LO` + `SEM_EXECUTE`). On desktop, `_nvgpu_signal` is False, so the condition evaluates the same as before.
 
 The GPFIFO path serializes correctly because the GPU's Host processes GPFIFO entries in submission order. The QMD inline path is faster (0 GPFIFO entries) but has the CWD TOCTOU race on Tegra SoC.
 
@@ -630,12 +630,12 @@ The GPFIFO path serializes correctly because the GPU's Host processes GPFIFO ent
 
 **Was:** `host=options.host)`
 
-TegraIface uses the `uncached` flag to select write-combine vs inner-cacheable caching. Without this, all buffers would default to inner-cacheable, which is wrong for GPFIFO/control buffers that the CPU writes and the GPU reads via DMA (those need write-combine). The existing interfaces (NVKIface, PCIIface) already accept and use `uncached` in their `alloc()` — upstream just wasn't passing it through from `NVAllocator._alloc`.
+NVGPUIface uses the `uncached` flag to select write-combine vs inner-cacheable caching. Without this, all buffers would default to inner-cacheable, which is wrong for GPFIFO/control buffers that the CPU writes and the GPU reads via DMA (those need write-combine). The existing interfaces (NVKIface, PCIIface) already accept and use `uncached` in their `alloc()` — upstream just wasn't passing it through from `NVAllocator._alloc`.
 
-### Line 577: `is_tegra()` method
+### Line 577: `is_nvgpu()` method
 
 ```python
-  def is_tegra(self) -> bool: return isinstance(self.iface, TegraIface)
+  def is_nvgpu(self) -> bool: return isinstance(self.iface, NVGPUIface)
 ```
 
 Parallel to existing `is_nvd()` on line 576. Used in 8 places to guard Tegra-specific behavior. `isinstance` is O(1).
@@ -643,29 +643,29 @@ Parallel to existing `is_nvd()` on line 576. Used in 8 places to guard Tegra-spe
 ### Line 581: `_select_iface` order
 
 ```python
-    self.iface = self._select_iface(TegraIface, NVKIface, PCIIface)
+    self.iface = self._select_iface(NVGPUIface, NVKIface, PCIIface)
 ```
 
 **Was:** `self._select_iface(NVKIface, PCIIface)`
 
-`_select_iface` tries each iface in order. First one whose `__init__` doesn't throw wins. TegraIface checks for `/dev/nvgpu/igpu0/ctrl` — if it doesn't exist, raises `FileNotFoundError` and falls through. On desktop, this adds ~1µs (one `stat` syscall).
+`_select_iface` tries each iface in order. First one whose `__init__` doesn't throw wins. NVGPUIface checks for `/dev/nvgpu/igpu0/ctrl` — if it doesn't exist, raises `FileNotFoundError` and falls through. On desktop, this adds ~1µs (one `stat` syscall).
 
-TegraIface must be first because on Jetson with nvidia.ko loaded (CUDA compat), NVKIface would also succeed but target the wrong driver path.
+NVGPUIface must be first because on Jetson with nvidia.ko loaded (CUDA compat), NVKIface would also succeed but target the wrong driver path.
 
 ### Line 603: Smaller gpfifo_area on Tegra
 
 ```python
-    self.gpfifo_area = self.iface.alloc(0x10000 if self.is_tegra() else 0x300000, ...)
+    self.gpfifo_area = self.iface.alloc(0x10000 if self.is_nvgpu() else 0x300000, ...)
 ```
 
 **Was:** `0x300000`
 
-64KB instead of 3MB. nvgpu's SETUP_BIND maps the entire dmabuf into the channel's internal VA. With 3MB, ALLOC_OBJ_CTX fails (not enough channel VA). TegraIface creates per-channel small dmabufs and MAP_FIXED overlays them into this area.
+64KB instead of 3MB. nvgpu's SETUP_BIND maps the entire dmabuf into the channel's internal VA. With 3MB, ALLOC_OBJ_CTX fails (not enough channel VA). NVGPUIface creates per-channel small dmabufs and MAP_FIXED overlays them into this area.
 
 ### Lines 609–611: Smaller gpfifo entries and DMA offset
 
 ```python
-    _gfe, _doff = (0x400, 0x3000) if self.is_tegra() else (0x10000, 0x100000)
+    _gfe, _doff = (0x400, 0x3000) if self.is_nvgpu() else (0x10000, 0x100000)
     assert _doff >= _gfe * 8 + 0x1000, f"gpfifo layout overflow: _doff={_doff:#x} needs >= {_gfe*8+0x1000:#x} (ring+USERD page)"
     self.compute_gpfifo = self._new_gpu_fifo(self.gpfifo_area, ctxshare, self.channel_group, offset=0, entries=_gfe, compute=True)
     self.dma_gpfifo = self._new_gpu_fifo(self.gpfifo_area, ctxshare, self.channel_group, offset=_doff, entries=_gfe, compute=False)
@@ -678,17 +678,17 @@ Tegra: 1024 entries per channel (vs 65536 on desktop), DMA channel at offset 0x3
 ### Line 632: PMA disabled on Tegra
 
 ```python
-    self.pma_enabled = PMA.value > 0 and PROFILE >= 1 and not self.is_tegra()
+    self.pma_enabled = PMA.value > 0 and PROFILE >= 1 and not self.is_nvgpu()
 ```
 
 **Was:** `PMA.value > 0 and PROFILE >= 1`
 
 PMA (Performance Monitoring API) uses RM-specific profiling commands that don't exist in nvgpu. Disabling on Tegra prevents AttributeError in `_prof_init`.
 
-### Line 635: Enable `_tegra_signal`
+### Line 635: Enable `_nvgpu_signal`
 
 ```python
-    if self.is_tegra(): NVComputeQueue._tegra_signal = True  # force GPFIFO signal path
+    if self.is_nvgpu(): NVComputeQueue._nvgpu_signal = True  # force GPFIFO signal path
 ```
 
 Activates the signal path workaround. Placed here (after super().__init__, before _setup_gpfifos) so the first gpfifo setup commands already use the GPFIFO signal path.
@@ -696,7 +696,7 @@ Activates the signal path workaround. Placed here (after super().__init__, befor
 ### Line 680: 40-bit VA windows
 
 ```python
-    self.shared_mem_window, self.local_mem_window = (0xFE00000000, 0xFD00000000) if self.is_tegra() else (0x729400000000, 0x729300000000)
+    self.shared_mem_window, self.local_mem_window = (0xFE00000000, 0xFD00000000) if self.is_nvgpu() else (0x729400000000, 0x729300000000)
 ```
 
 **Was:** `0x729400000000, 0x729300000000`
@@ -706,7 +706,7 @@ Orin has 40-bit GPU VA (1TB max). Desktop addresses at 0x7294/0x7293 × 2⁴⁰ 
 ### Line 735: Tegra device hang guard
 
 ```python
-    if self.is_tegra(): raise RuntimeError("Tegra device hang, nvgpu driver resets GPU channel on fd close")
+    if self.is_nvgpu(): raise RuntimeError("Tegra device hang, nvgpu driver resets GPU channel on fd close")
 ```
 
 `on_device_hang` normally reads SM error states via the GT200_DEBUGGER RM object. nvgpu doesn't support this — the debugger object was allocated but is a no-op. Rather than calling RM control commands that won't work, raise immediately with a message noting that nvgpu will clean up the channel when the fd is closed.

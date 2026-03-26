@@ -6,7 +6,7 @@
 **GPU:** ga10b iGPU, Ampere arch, SM 8.7, compute class 0xc7c0
 **CUDA:** 12.6
 **tinygrad:** v0.12.0 (commit cc9bf8cc)
-**Backend under test:** `TegraIface` in `ops_nv.py` (`NV=1`)
+**Backend under test:** `NVGPUIface` in `ops_nv.py` (`NV=1`)
 **Reference backend:** CUDA (`CUDA=1`)
 
 ---
@@ -59,7 +59,7 @@ NV=1 went from 2-4.6× **slower** than CUDA=1 to 1.1-2.5× **faster**.
 
 | # | Bug | Severity | Fix |
 |---|-----|----------|-----|
-| 1 | QMD reuse race — `test_exec_2_kernels` val=198 | Critical | Pushbuffer-based signal release on Tegra (`_tegra_signal = True`) |
+| 1 | QMD reuse race — `test_exec_2_kernels` val=198 | Critical | Pushbuffer-based signal release on Tegra (`_nvgpu_signal = True`) |
 | 2 | nvmap allocation tag warnings in dmesg | Medium | Added `_NVMAP_TAG_TINYGRAD = 0x0900` to all alloc sites |
 | 3 | Copyout D→H 2-4.6× slower than CUDA=1 | Medium | Direct memmove for Tegra unified memory (skip DMA staging) |
 | 4 | `cuda_fp16.h` not found by NVRTC | Low | Fixed `CUDA_INCLUDE_PATH` → `cuda_cudart` include + patched `compiler_cuda.py` |
@@ -90,7 +90,7 @@ Validate the NV/Tegra backend is correct and robust, then benchmark it against C
 ```
 ┌─────────────────────────────────────────────────┐
 │  1. Run correctness tests (B1→B6)               │
-│  2. Fix any failures in ops_nv.py TegraIface    │
+│  2. Fix any failures in ops_nv.py NVGPUIface    │
 │  3. Re-run to confirm fix, no regressions       │
 │  4. Once all green → run benchmarks (C1→C5)     │
 │  5. Analyze results, identify bottlenecks       │
@@ -342,7 +342,7 @@ NV=1 python3 -m pytest test/test_jit.py -v --tb=short 2>&1 | tee ../tests/result
 | `test_non_power_of_2_matmul` | Matmul with non-aligned dims. | ✅ |
 | `test_all_dtypes` | float32, float16, int32, int8, bool — basic ops on each dtype. Compare NV=1 vs numpy. | ✅ |
 | `test_gpfifo_ring_wraparound` | Submit > 1024 commands (ring size) to force wraparound. Verify no corruption. | ✅ |
-| `test_free_correctness` | Audit `TegraIface.free()`: verify fd count doesn't grow after alloc/free cycles. | ✅ |
+| `test_free_correctness` | Audit `NVGPUIface.free()`: verify fd count doesn't grow after alloc/free cycles. | ✅ |
 | `test_cache_invalidation_pattern` | Write→compute→readback→modify→re-compute→readback. Tests whether NOP'd `invalidate_caches()` causes stale data. | ✅ |
 | `test_large_grid_launch` | Launch kernel with max grid dimensions. Tests QMD CTA/grid field limits. | ✅ |
 
@@ -647,7 +647,7 @@ After benchmarking, investigate these areas to close the NV-vs-CUDA gap. Each li
 
 ```python
 def _copyout(self, dest:memoryview, src:HCQBuffer):
-    if self.dev.is_tegra():
+    if self.dev.is_nvgpu():
       self.dev.synchronize()
       ctypes.memmove(mv_address(dest), src.va_addr, len(dest))
       return
@@ -664,11 +664,11 @@ def _copyout(self, dest:memoryview, src:HCQBuffer):
 
 ### D1. Memory Allocation Strategy — `INNER_CACHEABLE` vs `WRITE_COMBINE`
 
-**Context:** Phase 2 testing showed `INNER_CACHEABLE` reads at ~11.8 GB/s vs `WRITE_COMBINE` at ~691 MB/s (17× slower). The current `TegraIface.alloc()` uses `INNER_CACHEABLE` by default.
+**Context:** Phase 2 testing showed `INNER_CACHEABLE` reads at ~11.8 GB/s vs `WRITE_COMBINE` at ~691 MB/s (17× slower). The current `NVGPUIface.alloc()` uses `INNER_CACHEABLE` by default.
 
 **Opportunity:** Verify CUDA backend's allocation cacheability policy. If CUDA uses different policies for different buffer types (e.g., `WRITE_COMBINE` for output buffers that GPU writes and CPU reads), we may benefit from matching that strategy.
 
-**Code:** `TegraIface.alloc()` in `ops_nv.py` — the `NVMAP_HANDLE_INNER_CACHEABLE` flag.
+**Code:** `NVGPUIface.alloc()` in `ops_nv.py` — the `NVMAP_HANDLE_INNER_CACHEABLE` flag.
 
 ### D2. GPFIFO Entry Count Tuning
 
@@ -700,7 +700,7 @@ def _copyout(self, dest:memoryview, src:HCQBuffer):
 
 **Opportunity:** Determine if the Jetson's cache-coherent memory (IO coherence via CVM/SysRAM) makes this unnecessary, or if we need a Tegra-native cache flush ioctl. This could affect correctness under memory-intensive workloads.
 
-**Code:** `TegraIface.rm_control()` — the `FB_FLUSH_GPU_CACHE` case.
+**Code:** `NVGPUIface.rm_control()` — the `FB_FLUSH_GPU_CACHE` case.
 
 ### D6. SM Per TPC Hardcode
 
@@ -708,7 +708,7 @@ def _copyout(self, dest:memoryview, src:HCQBuffer):
 
 **Opportunity:** Query actual value from GPU characteristics or kernel driver. The `_nvgpu_gpu_characteristics` struct has `num_tpc_per_gpc` and `sm_arch_sm_version` but not SM-per-TPC directly. Check if ga10b HAL code in L4T sources confirms `sm_per_tpc=2`.
 
-**Code:** `TegraIface.rm_control()` — the `GR_GET_INFO` hardcoded dict.
+**Code:** `NVGPUIface.rm_control()` — the `GR_GET_INFO` hardcoded dict.
 
 ### D7. Deterministic Channel Flags
 
@@ -716,7 +716,7 @@ def _copyout(self, dest:memoryview, src:HCQBuffer):
 
 **Opportunity:** Verify this flag is being used correctly and that we're not accidentally falling through to the non-deterministic path. Check if `DETERMINISTIC` mode has measurable latency benefits.
 
-**Code:** `TegraIface.rm_alloc()` — channel setup flags.
+**Code:** `NVGPUIface.rm_alloc()` — channel setup flags.
 
 ### D8. Shared Memory Window Placement
 
@@ -732,10 +732,10 @@ def _copyout(self, dest:memoryview, src:HCQBuffer):
 
 | # | Issue | Severity | Status |
 |---|-------|----------|--------|
-| 1 | ~~`test_exec_2_kernels_100_times` gets val=198 instead of 200~~ **FIXED**: QMD reuse race — CPU overwrites QMD release_payload while GPU reads dependent QMD chain. On Tegra, fast MMIO doorbell outpaces GPU QMD reads (desktop masked by PCIe latency). Fix: force pushbuffer-based signal release on Tegra (`NVComputeQueue._tegra_signal = True`). | **Critical** | ✅ Fixed |
+| 1 | ~~`test_exec_2_kernels_100_times` gets val=198 instead of 200~~ **FIXED**: QMD reuse race — CPU overwrites QMD release_payload while GPU reads dependent QMD chain. On Tegra, fast MMIO doorbell outpaces GPU QMD reads (desktop masked by PCIe latency). Fix: force pushbuffer-based signal release on Tegra (`NVComputeQueue._nvgpu_signal = True`). | **Critical** | ✅ Fixed |
 | 2 | ~~nvmap `allocation tag` kernel WARNING~~ **FIXED**: bits [31:16] of `_nvmap_alloc_handle.flags` must contain a nonzero tag. Added `_NVMAP_TAG_TINYGRAD = 0x0900` to all 3 alloc sites. | Medium | ✅ Fixed |
 | 3 | ~~`test_map_cpu_buffer_to_device` fails — `TegraAllocator.map()` is a no-op, so CPU buffers can't be copied via GPU DMA~~ Partially mitigated by direct memcpy path (DMA staging bypassed) | Medium | ⬜ TODO |
-| 4 | `TegraIface.free()` has contradictory `None` check: inner `if mem.view is None` inside block guarded by `if mem.view is not None` — always evaluates to `mem.view._addr`. May be correct by accident but logic is confusing. | Low | ⬜ Audit in B4 |
+| 4 | `NVGPUIface.free()` has contradictory `None` check: inner `if mem.view is None` inside block guarded by `if mem.view is not None` — always evaluates to `mem.view._addr`. May be correct by accident but logic is confusing. | Low | ⬜ Audit in B4 |
 | 5 | `invalidate_caches()` is NOP'd — could cause stale data under certain access patterns | Medium | ⬜ Test in B4 |
 | 6 | `num_sm_per_tpc` hardcoded to 2 — may affect occupancy/grid calculations | Low | ⬜ Verify in B4 |
 | 7 | `viddec_class=None` — video decode unavailable, `NVVideoQueue` methods will fail | Info | N/A (expected on Tegra) |
@@ -823,7 +823,7 @@ NV=1 peaks at **1552.5 GFLOPS** in fp16 (11× the fp32 peak), confirming the Ori
 **Kernel logs (dmesg):** ✅ Clean after all tests — no sked exceptions, no nvmap tag warnings, no CE engine errors.
 
 **Failures fixed this session:**
-1. **QMD reuse race** (`test_exec_2_kernels_100_times` val=198): Forced pushbuffer-based signal release on Tegra via `NVComputeQueue._tegra_signal`. Root cause: fast MMIO doorbell lets CPU overwrite QMD release_payload before GPU reads dependent QMD chain. Pushbuffer signal values are bump-allocated per submit (immutable), eliminating the race.
+1. **QMD reuse race** (`test_exec_2_kernels_100_times` val=198): Forced pushbuffer-based signal release on Tegra via `NVComputeQueue._nvgpu_signal`. Root cause: fast MMIO doorbell lets CPU overwrite QMD release_payload before GPU reads dependent QMD chain. Pushbuffer signal values are bump-allocated per submit (immutable), eliminating the race.
 2. **nvmap tag warnings**: Added `_NVMAP_TAG_TINYGRAD = 0x0900` to `_nvmap_alloc_handle.flags` at all 3 allocation sites.
 3. **Reverted unnecessary WC change**: The `NVAllocator._alloc` WC-for-Tegra-cpu_access change was based on wrong root cause analysis (cache coherence). Reverted — the real fix is pushbuffer signal.
 4. **test_40bit_va_boundary API fix**: Updated `t.lazydata.buffer.nbuf.va_addr` → `t._buffer()._buf.va_addr` (deprecated API).
@@ -858,7 +858,7 @@ NV=1 peaks at **1552.5 GFLOPS** in fp16 (11× the fp32 peak), confirming the Ori
 | [phase1.md](phase1.md) | Reverse-engineering nvgpu ioctls |
 | [phase2.md](phase2.md) | Memory management via nvmap |
 | [phase3.md](phase3.md) | Command submission (GPFIFO/QMD) |
-| [phase4.md](phase4.md) | TegraIface integration into tinygrad |
+| [phase4.md](phase4.md) | NVGPUIface integration into tinygrad |
 | [Learning-Phase1.md](Learning-Phase1.md) | Methodology walkthrough (Phase 1) |
 | [Learning-Phase2.md](Learning-Phase2.md) | Methodology walkthrough (Phase 2) |
 | [Learning-Phase3.md](Learning-Phase3.md) | Methodology walkthrough (Phase 3) |
@@ -868,7 +868,7 @@ NV=1 peaks at **1552.5 GFLOPS** in fp16 (11× the fp32 peak), confirming the Ori
 
 | What | File | Notes |
 |------|------|-------|
-| TegraIface class | `tinygrad/tinygrad/runtime/ops_nv.py` ~L575-1100 | The main backend under test |
+| NVGPUIface class | `tinygrad/tinygrad/runtime/ops_nv.py` ~L575-1100 | The main backend under test |
 | HCQ framework | `tinygrad/tinygrad/runtime/support/hcq.py` | Shared infra (signals, queues, allocator) |
 | NVDevice | `tinygrad/tinygrad/runtime/ops_nv.py` ~L1100+ | Device init, GPFIFO setup |
 | NVComputeQueue | `tinygrad/tinygrad/runtime/ops_nv.py` | QMD build, kernel exec |

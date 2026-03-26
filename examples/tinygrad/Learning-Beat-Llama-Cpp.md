@@ -651,7 +651,7 @@ At batch=1, NV ties or slightly beats CUDA on the same kernels, with BEAM giving
 | File | What | Relevant Section |
 |------|------|-----------------|
 | `tinygrad/codegen/opt/heuristic.py` | Kernel optimization heuristics | Lines 65-85 (matvec section) |
-| `tinygrad/runtime/ops_nv.py` | NV/Tegra backend (driver interface) | TegraIface class (~L780) |
+| `tinygrad/runtime/ops_nv.py` | NV/Tegra backend (driver interface) | NVGPUIface class (~L780) |
 | `tinygrad/apps/llm.py` | LLM inference app | `from_gguf()`, `generate()` |
 | `tinygrad/nn/state.py` | GGUF loading / Q6_K dequant | Lines ~325-342 |
 | `tinygrad/codegen/opt/postrange.py` | BEAM search entry point | `apply_opts()` |

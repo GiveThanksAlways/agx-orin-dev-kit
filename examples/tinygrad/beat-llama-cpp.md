@@ -465,14 +465,14 @@ Softmax fusion alone saves 2/3 of attention memory traffic for that stage. But a
 
 ## Phase 5: Memory System
 
-### 5a: Huge pages for TegraIface
+### 5a: Huge pages for NVGPUIface
 
 The NVKIface (desktop) path at `tinygrad/runtime/ops_nv.py` line 494 uses 2MB huge pages for allocations >=8MB:
 ```python
 page_size = (2 << 20) if size >= (8 << 20) else (4 << 10)
 ```
 
-The TegraIface at `tinygrad/runtime/ops_nv.py` line 1166 always uses `mmap.PAGESIZE` (4KB) for the GPU page table:
+The NVGPUIface at `tinygrad/runtime/ops_nv.py` line 1166 always uses `mmap.PAGESIZE` (4KB) for the GPU page table:
 ```python
 page_size = mmap.PAGESIZE  # GPU MMU page size -- always 4KB on Tegra ga10b
 ```
@@ -481,7 +481,7 @@ However, `alloc_align` does handle 2MB alignment already. The issue is the GPU's
 
 **What to try:**
 ```python
-# In TegraIface.alloc():
+# In NVGPUIface.alloc():
 # Use mmap.MAP_HUGETLB for large allocations to request 2MB SMMU pages
 import ctypes
 MAP_HUGETLB = 0x40000  # Linux: force huge pages
@@ -556,7 +556,7 @@ The `llm.py` server mode (`--serve`) currently handles one request at a time. Co
 | File | What it does | Relevant to |
 |------|-------------|-------------|
 | `renderer/ptx.py` | PTX assembly generation | Phase 0 (misaligned loads) |
-| `runtime/ops_nv.py` | TegraIface — nvgpu driver interface | Phase 0, 5 |
+| `runtime/ops_nv.py` | NVGPUIface — nvgpu driver interface | Phase 0, 5 |
 | `apps/llm.py` | LLM app (Transformer, GGUF loading, inference) | Phase 1, 2 |
 | `nn/state.py` | `ggml_data_to_tensor`, `load_state_dict` | Phase 2 |
 | `schedule/indexing.py` | Kernel boundary decisions (rangeify) | Phase 2, 4 |
@@ -587,7 +587,7 @@ Note the slices at offsets 0, 128, 192, 208 within 210-byte blocks — these cau
 
 | Variable | Default | What it does |
 |----------|---------|-------------|
-| `NV=1` | 0 | Use NV/Tegra backend (TegraIface) |
+| `NV=1` | 0 | Use NV/Tegra backend (NVGPUIface) |
 | `CUDA=1` | 0 | Use CUDA driver API backend |
 | `HALF=1` | 1 (in llm.py) | Cast weights to fp16 |
 | `BEAM=N` | 0 | Beam search width for ALL kernels |

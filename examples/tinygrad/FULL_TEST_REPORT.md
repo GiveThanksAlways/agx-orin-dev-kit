@@ -346,4 +346,4 @@ NV=1 has 6 crash-prone test files due to Tegra iGPU driver edge cases (HCQ `_cop
 
 NixOS requires two flake-level workarounds: `CC=clang` in shellHook (stdenv override) and a flat `cuda-root` directory for `CUDA_PATH` (tinygrad's `DLL.findlib` searches top-level only). With these fixes, NixOS produces results identical to the Ubuntu container.
 
-The Tegra-specific code (`ops_nv.py` + `tegradev.py`) is production-ready for cross-distro deployment.
+The Tegra-specific code (`ops_nv.py` + `nvgpudev.py`) is production-ready for cross-distro deployment.

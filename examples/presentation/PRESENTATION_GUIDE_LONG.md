@@ -187,12 +187,12 @@ On Jetson Orin, it uses the Tegra nvgpu/nvmap kernel driver:
 - `/dev/nvgpu/igpu0/ctrl` — GPU control channel
 - `/dev/nvmap` — memory allocation and mapping
 
-We ported tinygrad's existing NV backend to AGX Orin by adapting the TegraIface
+We ported tinygrad's existing NV backend to AGX Orin by adapting the NVGPUIface
 ioctls for the Orin kernel interface. No CUDA runtime, no cuBLAS, no libcuda.so.
 
 ### How inference works (the four components)
 
-**1. TegraIface** — One-time setup. Opens device files, allocates GPU memory
+**1. NVGPUIface** — One-time setup. Opens device files, allocates GPU memory
 via nvmap ioctls, creates GPU command channels. Every GPU buffer is automatically
 mmap'd to a CPU-accessible address (Tegra unified memory).
 

@@ -11,7 +11,7 @@ These prompts are designed for three agents run sequentially (2 → 3 → 4), ea
 **Additional context file:** `phase2.md`
 
 ```
-You are continuing a multi-phase project to build a tinygrad NV backend ("TegraIface") for the NVIDIA Jetson Orin AGX 64GB. Phase 1 is COMPLETE — all nvgpu/nvmap ioctls have been reverse-engineered and 7/7 tests pass in test_nvgpu.py. Your job is Phase 2: Memory Management.
+You are continuing a multi-phase project to build a tinygrad NV backend ("NVGPUIface") for the NVIDIA Jetson Orin AGX 64GB. Phase 1 is COMPLETE — all nvgpu/nvmap ioctls have been reverse-engineered and 7/7 tests pass in test_nvgpu.py. Your job is Phase 2: Memory Management.
 
 ## Your Goal
 
@@ -87,7 +87,7 @@ Good Luck and God Speed
 **Additional context files:** `phase3.md`, and also include `phase2.md` (Agent 3 depends on Phase 2's allocator)
 
 ```
-You are continuing a multi-phase project to build a tinygrad NV backend ("TegraIface") for the NVIDIA Jetson Orin AGX 64GB. Phase 1 (ioctl reverse-engineering) is COMPLETE with 7/7 tests passing. Phase 2 (memory management) should already be complete — its TegraAllocator class and mmap tests are in test_nvgpu.py. Your job is Phase 3: Command Submission.
+You are continuing a multi-phase project to build a tinygrad NV backend ("NVGPUIface") for the NVIDIA Jetson Orin AGX 64GB. Phase 1 (ioctl reverse-engineering) is COMPLETE with 7/7 tests passing. Phase 2 (memory management) should already be complete — its TegraAllocator class and mmap tests are in test_nvgpu.py. Your job is Phase 3: Command Submission.
 
 ## Your Goal
 
@@ -227,45 +227,45 @@ Good Luck and God Speed
 
 ---
 
-## Prompt for Agent 4 — Phase 4: TegraIface Integration
+## Prompt for Agent 4 — Phase 4: NVGPUIface Integration
 
 **Additional context files:** `phase4.md`, tinygrad's `ops_nv.py` (critical!), and `tinygrad/tinygrad/runtime/support/hcq.py`
 
 ```
-You are continuing a multi-phase project to build a tinygrad NV backend ("TegraIface") for the NVIDIA Jetson Orin AGX 64GB. Phase 1 (ioctl reverse-engineering), Phase 2 (memory management), and Phase 3 (command submission) are COMPLETE. Their results are in test_nvgpu.py, phase2.md, and phase3.md. Your job is Phase 4: TegraIface Integration — building the actual tinygrad backend class.
+You are continuing a multi-phase project to build a tinygrad NV backend ("NVGPUIface") for the NVIDIA Jetson Orin AGX 64GB. Phase 1 (ioctl reverse-engineering), Phase 2 (memory management), and Phase 3 (command submission) are COMPLETE. Their results are in test_nvgpu.py, phase2.md, and phase3.md. Your job is Phase 4: NVGPUIface Integration — building the actual tinygrad backend class.
 
 ## Your Goal
 
-Build a `TegraIface` class that plugs into tinygrad's NV runtime, enabling `NV=1` on Jetson Orin AGX. By the end of this phase:
+Build a `NVGPUIface` class that plugs into tinygrad's NV runtime, enabling `NV=1` on Jetson Orin AGX. By the end of this phase:
 
-1. `TegraIface` class in `tinygrad/tinygrad/runtime/ops_nv.py` that implements the same interface as `NVKIface` and `PCIIface`
-2. `NVDevice` modified to try `TegraIface` when on Jetson (detected via `/dev/nvgpu/igpu0/ctrl`)
+1. `NVGPUIface` class in `tinygrad/tinygrad/runtime/ops_nv.py` that implements the same interface as `NVKIface` and `PCIIface`
+2. `NVDevice` modified to try `NVGPUIface` when on Jetson (detected via `/dev/nvgpu/igpu0/ctrl`)
 3. Basic operations working: `NV=1 python3 -c "from tinygrad import Tensor; print(Tensor([1,2,3]).numpy())"`
 4. Full test: `NV=1 python3 -c "from tinygrad import Tensor; print((Tensor([1,2,3]) + Tensor([4,5,6])).numpy())"` → `[5 7 9]`
 
-## Architecture — What TegraIface Replaces
+## Architecture — What NVGPUIface Replaces
 
 tinygrad's NV backend has a clear separation:
 - **Interface layer** (NVKIface/PCIIface): Handles device-specific driver communication (memory alloc, channel creation, command submission)
 - **GPU programming layer** (NVComputeQueue/NVCopyQueue): Formats push buffers, QMDs, methods — this is architecture-specific (Ampere/Hopper/Blackwell) but NOT driver-specific
 
-TegraIface ONLY replaces the interface layer. The GPU programming layer stays the same because ga10b IS Ampere.
+NVGPUIface ONLY replaces the interface layer. The GPU programming layer stays the same because ga10b IS Ampere.
 
 ## The Interface Contract
 
-Study `NVKIface` and `PCIIface` carefully. Here's what TegraIface must implement:
+Study `NVKIface` and `PCIIface` carefully. Here's what NVGPUIface must implement:
 
 ### Required Methods
 
 ```python
-class TegraIface:
+class NVGPUIface:
     def __init__(self, dev, device_id):
         """Initialize: open /dev/nvmap + /dev/nvgpu/igpu0/ctrl, detect GPU.
         Set self.compute_class, self.gpfifo_class, self.dma_class, self.viddec_class.
         These come from GET_CHARACTERISTICS (already decoded in test_nvgpu.py)."""
         
     def rm_alloc(self, parent, clss, params=None, root=None) -> int:
-        """On NVKIface this allocates RM objects. On TegraIface, we need to translate
+        """On NVKIface this allocates RM objects. On NVGPUIface, we need to translate
         RM class numbers to nvgpu equivalents. Key mappings:
         - NV01_DEVICE_0 → just store metadata (no nvgpu equivalent, Tegra has no device objects)
         - NV20_SUBDEVICE_0 → same (no equivalent)
@@ -317,7 +317,7 @@ class TegraIface:
 
 ### Key Differences from NVKIface
 
-| Aspect | NVKIface | TegraIface |
+| Aspect | NVKIface | NVGPUIface |
 |--------|----------|------------|
 | Device open | /dev/nvidiactl + /dev/nvidia-uvm | /dev/nvmap + /dev/nvgpu/igpu0/ctrl |
 | RM objects | Full RM hierarchy (root→device→subdevice) | No RM hierarchy; use nvgpu ioctls directly |
@@ -336,10 +336,10 @@ In `NVDevice.__init__()`, change the iface selection:
 self.iface = self._select_iface(NVKIface, PCIIface)
 
 # Change to:
-self.iface = self._select_iface(TegraIface, NVKIface, PCIIface)
+self.iface = self._select_iface(NVGPUIface, NVKIface, PCIIface)
 ```
 
-TegraIface should be tried FIRST. Its `__init__` should raise an exception if `/dev/nvgpu/igpu0/ctrl` doesn't exist, causing `_select_iface` to fall through to NVKIface/PCIIface.
+NVGPUIface should be tried FIRST. Its `__init__` should raise an exception if `/dev/nvgpu/igpu0/ctrl` doesn't exist, causing `_select_iface` to fall through to NVKIface/PCIIface.
 
 ### The rm_alloc Translation Challenge
 
@@ -350,7 +350,7 @@ self.subdevice = self.iface.rm_alloc(self.nvdevice, nv_gpu.NV20_SUBDEVICE_0, ...
 self.virtmem = self.iface.rm_alloc(self.nvdevice, nv_gpu.NV01_MEMORY_VIRTUAL, ...)
 ```
 
-For TegraIface, these RM classes don't exist. You need to:
+For NVGPUIface, these RM classes don't exist. You need to:
 1. Return fake handles for NV01_DEVICE_0, NV20_SUBDEVICE_0 (they're just hierarchy containers)
 2. For NV01_MEMORY_VIRTUAL, actually call ALLOC_AS and return the AS fd as the handle
 3. For KEPLER_CHANNEL_GROUP_A, call OPEN_TSG
@@ -371,7 +371,7 @@ Use a handle counter + dictionary to map fake handles → nvgpu state (fds, etc)
 ## Iteration Loop
 
 1. **FIRST: Deep-read NVKIface and NVDevice.__init__()** — understand every rm_alloc, rm_control, and setup call. Map each one to its nvgpu equivalent.
-2. **Stub out TegraIface** with all methods raising NotImplementedError
+2. **Stub out NVGPUIface** with all methods raising NotImplementedError
 3. **Implement detection** — `__init__` tries opening `/dev/nvgpu/igpu0/ctrl`, raises if not found
 4. **Implement memory** — `alloc()` and `free()` using nvmap
 5. **Implement channel setup** — translate the RM channel creation to nvgpu TSG+channel pipeline
@@ -384,13 +384,13 @@ Use a handle counter + dictionary to map fake handles → nvgpu state (fds, etc)
 - `NV=1 python3 -c "from tinygrad import Tensor; print(Tensor([1,2,3]).numpy())"` → `[1 2 3]`
 - `NV=1 python3 -c "from tinygrad import Tensor; print((Tensor.randn(4,4) @ Tensor.randn(4,4)).numpy())"` → correct matrix multiply
 - No crashes, no hangs, clean error handling
-- TegraIface is a clean, maintainable class in ops_nv.py
+- NVGPUIface is a clean, maintainable class in ops_nv.py
 - phase4.md updated with architecture decisions and test results
 
 ## Progress Tracking
 
 Build incrementally and test at each step. Good milestones to print/confirm:
-1. `TegraIface.__init__` succeeds (device detected)
+1. `NVGPUIface.__init__` succeeds (device detected)
 2. `rm_alloc(NV01_DEVICE_0)` returns without error
 3. `alloc()` returns a valid HCQBuffer
 4. Channel setup completes
@@ -405,10 +405,10 @@ Log each milestone so progress is visible.
 - **Don't modify the GPU programming layer** (NVComputeQueue, NVCopyQueue, QMD format). ga10b uses IDENTICAL Ampere class methods as desktop. Only the DRIVER layer differs.
 - **NVDevice makes many rm_alloc/rm_control calls** — you MUST handle all of them, even if some become NOPs on Tegra. If rm_alloc returns a handle that NVDevice later passes to rm_control, your handle mapping must be consistent.
 - **HCQBuffer contract:** alloc() must return HCQBuffer with correct va_addr (GPU VA), size, view (MMIOInterface for CPU access), and meta (for free/map to use).
-- **VA allocator:** NVKIface uses BumpAllocator for VA addresses. TegraIface needs one too, but the range is different: 0x200000 to 0xFFFFE00000 (from ALLOC_AS in Phase 1). Or let MAP_BUFFER_EX auto-assign with offset=0.
-- **The gpfifo_area allocation** in NVDevice is 0x300000 bytes with `force_devmem=True` and WC mapping. TegraIface.alloc() must handle the `force_devmem` kwarg (just allocate normally since Tegra has no separate VRAM).
-- **sm_version:** NVKIface gets this via RM control calls (NV2080_CTRL_CMD_GR_GET_INFO). TegraIface must return it from GET_CHARACTERISTICS: `sm_arch_sm_version=0x807` → this is already in the right format for tinygrad.
-- **The `_query_gpu_info` method** in NVDevice asks for `num_gpcs`, `num_tpc_per_gpc`, `num_sm_per_tpc`, `max_warps_per_sm`, `sm_version` via rm_control. TegraIface must return these from GET_CHARACTERISTICS or other nvgpu ioctls.
+- **VA allocator:** NVKIface uses BumpAllocator for VA addresses. NVGPUIface needs one too, but the range is different: 0x200000 to 0xFFFFE00000 (from ALLOC_AS in Phase 1). Or let MAP_BUFFER_EX auto-assign with offset=0.
+- **The gpfifo_area allocation** in NVDevice is 0x300000 bytes with `force_devmem=True` and WC mapping. NVGPUIface.alloc() must handle the `force_devmem` kwarg (just allocate normally since Tegra has no separate VRAM).
+- **sm_version:** NVKIface gets this via RM control calls (NV2080_CTRL_CMD_GR_GET_INFO). NVGPUIface must return it from GET_CHARACTERISTICS: `sm_arch_sm_version=0x807` → this is already in the right format for tinygrad.
+- **The `_query_gpu_info` method** in NVDevice asks for `num_gpcs`, `num_tpc_per_gpc`, `num_sm_per_tpc`, `max_warps_per_sm`, `sm_version` via rm_control. NVGPUIface must return these from GET_CHARACTERISTICS or other nvgpu ioctls.
 
 ## Final Deliverable: Learning Document
 
@@ -426,7 +426,7 @@ Good Luck and God Speed
 **Additional context files:** `robust-testing-and-performance.md` (master tracking doc — read ALL of it), `tests/dmesg_checker.py`, tinygrad's `ops_nv.py` (the backend under test), `tinygrad/tinygrad/runtime/support/hcq.py` (HCQ framework), and optionally `nv-attempt.md` (full build history)
 
 ```
-You are continuing a multi-phase project to build and harden a tinygrad NV backend ("TegraIface") for the NVIDIA Jetson Orin AGX 64GB. Phases 1-4 are COMPLETE — the TegraIface class is fully functional and 20/20 HCQ tests pass. Your job is Phase 5: Robust Testing & Performance Benchmarking.
+You are continuing a multi-phase project to build and harden a tinygrad NV backend ("NVGPUIface") for the NVIDIA Jetson Orin AGX 64GB. Phases 1-4 are COMPLETE — the NVGPUIface class is fully functional and 20/20 HCQ tests pass. Your job is Phase 5: Robust Testing & Performance Benchmarking.
 
 ## Your Goal
 
@@ -458,7 +458,7 @@ Complete all remaining phases in `robust-testing-and-performance.md` — specifi
 - **tinygrad:** v0.12.0, commit cc9bf8cc on branch `nv-agx-orin-dev-kit`
 
 ### Key Code Locations
-- **TegraIface:** `tinygrad/tinygrad/runtime/ops_nv.py` ~L575-1100
+- **NVGPUIface:** `tinygrad/tinygrad/runtime/ops_nv.py` ~L575-1100
 - **NVDevice:** `tinygrad/tinygrad/runtime/ops_nv.py` ~L1100+
 - **HCQ framework:** `tinygrad/tinygrad/runtime/support/hcq.py`
 - **dmesg checker:** `tests/dmesg_checker.py`
@@ -467,8 +467,8 @@ Complete all remaining phases in `robust-testing-and-performance.md` — specifi
 ### Known Issues You Will Encounter
 1. **`test_map_cpu_buffer_to_device` fails** — `TegraAllocator.map()` is a no-op. CPU buffers can't be DMA-copied to GPU. If tests need this, implement `map()` or work around it.
 2. **Error cascade in test suite** — When one test fails and sets `device.error_state`, ALL subsequent tests fail in `setUp()`. Workaround: run tests individually with `python3 -m unittest TestClass.test_name` or use `--failfast`.
-3. **`invalidate_caches()` is NOP'd** — The `NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE` RM control is a no-op in TegraIface. This might cause stale data issues under certain access patterns. Test this in B4.
-4. **`TegraIface.free()` has a contradictory None check** — The inner `if mem.view is None` is always False when inside `if mem.view is not None`. May be correct by accident. Audit in B4.
+3. **`invalidate_caches()` is NOP'd** — The `NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE` RM control is a no-op in NVGPUIface. This might cause stale data issues under certain access patterns. Test this in B4.
+4. **`NVGPUIface.free()` has a contradictory None check** — The inner `if mem.view is None` is always False when inside `if mem.view is not None`. May be correct by accident. Audit in B4.
 5. **`tu104_gr_init_commit_rtv_cb`** — harmless WARNING in dmesg on every GR context init. Known harmless, suppressed by dmesg_checker.
 
 ### Test Infrastructure Patterns
@@ -540,14 +540,14 @@ Fill in ALL the results tables in `robust-testing-and-performance.md`. Update th
 When you find NV=1 failures that don't occur on CUDA=1:
 1. Isolate the failing test to a minimal reproducer
 2. Check dmesg for GPU errors (sked exception, MMU fault, etc.)
-3. Look at the TegraIface code path the test exercises
+3. Look at the NVGPUIface code path the test exercises
 4. Fix in `ops_nv.py`
 5. Re-run the test AND all B1 tests (to check for regressions)
 6. Document the fix in the "Known Bugs" table and Results Log
 
 ## Important Patterns From Prior Work
 
-- **QMD reuse race was the hardest bug** — it manifested as occasional val=198 instead of 200 in `test_exec_2_kernels_100_times`. Root cause: fast MMIO doorbell on Tegra. Fix: `NVComputeQueue._tegra_signal = True` forces pushbuffer-based signal release. NEW bugs may have similar timing-dependent symptoms.
+- **QMD reuse race was the hardest bug** — it manifested as occasional val=198 instead of 200 in `test_exec_2_kernels_100_times`. Root cause: fast MMIO doorbell on Tegra. Fix: `NVComputeQueue._nvgpu_signal = True` forces pushbuffer-based signal release. NEW bugs may have similar timing-dependent symptoms.
 - **Making cmdq_page WC causes sked exceptions** — PBDMA requires cacheable pushbuffer on Tegra. Never change cmdq_page cacheability.
 - **INNER_CACHEABLE memory IS coherent** — Tegra's AXI fabric provides IO coherence. Don't add unnecessary cache flushes.
 - **Error cascade** — One failed test poisons `device.error_state` and all subsequent tests fail. Run tests individually to avoid this.

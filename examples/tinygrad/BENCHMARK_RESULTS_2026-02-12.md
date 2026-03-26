@@ -4,7 +4,7 @@
 
 **Device:** Jetson Orin AGX 64GB, JetPack 6, L4T r36.4.4, SM 8.7, CUDA 12.6, 64 GB LPDDR5  
 **tinygrad branch:** `nv-agx-orin-dev-kit` at commit `2439279b1`  
-**Key changes:** Matvec heuristic fix (CAST/MUL pattern matching), TegraIface VA window fix
+**Key changes:** Matvec heuristic fix (CAST/MUL pattern matching), NVGPUIface VA window fix
 
 ---
 
@@ -142,7 +142,7 @@ Effective memory bandwidth: **43-52 GB/s** (43-51% utilization of 100+ GB/s avai
 
 1. Fix JIT test race (pre-existing)
 2. Softmax kernel fusion (minor impact)
-3. Advanced TegraIface optimizations (P5 from nv-optimization-plan.md)
+3. Advanced NVGPUIface optimizations (P5 from nv-optimization-plan.md)
 
 ---
 

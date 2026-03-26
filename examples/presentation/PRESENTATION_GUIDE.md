@@ -8,7 +8,7 @@ and **why it's honest** (caveats up front, not hidden).
 
 Your wins are in **overhead-bound** and **memory-bound** regimes — small-to-mid models
 where framework dispatch and data transfer dominate GPU compute. You ported tinygrad's
-NV backend to AGX Orin by tweaking TegraIface ioctls. Everything stays in tinygrad.
+NV backend to AGX Orin by tweaking NVGPUIface ioctls. Everything stays in tinygrad.
 The C Hot Path is a bonus that proves what the same kernels can do without Python.
 
 ---
@@ -138,7 +138,7 @@ Published November 2025.
 > "tinygrad has an NV backend that talks to NVIDIA GPUs through raw kernel ioctls
 > — no CUDA runtime, no cuBLAS, no libcuda.so. On desktop, it uses the DRM driver.
 > On Jetson, it uses the Tegra nvgpu/nvmap driver. We ported this to AGX Orin
-> by adapting the TegraIface ioctls for the Orin kernel interface.
+> by adapting the NVGPUIface ioctls for the Orin kernel interface.
 >
 > The key trick is Tegra unified memory. CPU and GPU share the same physical DRAM.
 > Every GPU buffer has a CPU-accessible mmap'd address. Instead of going through
@@ -173,7 +173,7 @@ Published November 2025.
 
 | Component | What it is | Plain English |
 |-----------|-----------|---------------|
-| **TegraIface** | tinygrad's Tegra GPU interface | Opens `/dev/nvgpu/igpu0/ctrl` and `/dev/nvmap`, allocates GPU memory, creates command channels — all via Linux ioctls. No CUDA involved. |
+| **NVGPUIface** | tinygrad's Tegra GPU interface | Opens `/dev/nvgpu/igpu0/ctrl` and `/dev/nvmap`, allocates GPU memory, creates command channels — all via Linux ioctls. No CUDA involved. |
 | **HCQGraph** | Hardware Command Queue Graph | During warmup, tinygrad traces your model forward pass and builds a pre-baked GPU command buffer. At runtime, it replays that same buffer every time — similar concept to CUDA Graphs but over raw Tegra GPFIFO. |
 | **TinyJit** | tinygrad's JIT compiler | Captures the sequence of operations, fuses kernels, optionally runs BEAM search to find optimal GPU kernel configurations. After warmup, every call replays the captured graph. |
 | **cpu_view()** | CPU-accessible buffer address | On Tegra, every GPU buffer is mmap'd to a CPU address. `_buffer()._buf.cpu_view().addr` gives you that address. You can `memmove` to it directly — no copy API needed. |

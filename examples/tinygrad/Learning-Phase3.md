@@ -273,4 +273,4 @@ Phase 3 proved we can dispatch compute from userspace. Next steps toward a tinyg
 2. **Multiple kernel dispatches** — ring buffer management, GPFIFO wrap-around
 3. **Syncpoint-based completion** — use syncpoint_id=17 instead of semaphore polling
 4. **Performance optimization** — batch multiple kernels, minimize doorbell writes
-5. **tinygrad integration** — implement `TegraIface` backend class for tinygrad's runtime
+5. **tinygrad integration** — implement `NVGPUIface` backend class for tinygrad's runtime

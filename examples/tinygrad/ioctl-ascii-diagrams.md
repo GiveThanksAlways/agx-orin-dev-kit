@@ -1,6 +1,6 @@
 # IOCTL ASCII Diagrams -- Tinygrad NV=1 on Jetson Orin AGX
 
-Presentation-ready reference for the TegraIface reverse-engineering project.
+Presentation-ready reference for the NVGPUIface reverse-engineering project.
 
 Hardware: NVIDIA Jetson Orin AGX 64GB, ga10b iGPU (Ampere SM 8.7)
 Software: JetPack 6 (L4T r36.4.4), Kernel 5.15.148, CUDA 12.6, tinygrad v0.12.0
@@ -45,7 +45,7 @@ PCIIface failure:
 
 ### The Solution
 
-We built a third interface, **TegraIface**, by reverse-engineering the Jetson-specific
+We built a third interface, **NVGPUIface**, by reverse-engineering the Jetson-specific
 kernel drivers (nvgpu.ko + nvmap.ko) through a combination of:
 
 - Extracting and reading the L4T BSP kernel source (public_sources.tbz2)
@@ -99,9 +99,9 @@ Phase 3: Command Submission                                     15/15 tests pass
   - Fixed 3 bugs at once for SKED exception: wrong cache invalidate register,
     wrong qmd_version field, missing shader memory windows in push buffer
 
-Phase 4: TegraIface Integration                                 NV=1 working
+Phase 4: NVGPUIface Integration                                 NV=1 working
 ---------------------------------------------------------------------------
-  - Built ~400-line TegraIface class in tinygrad ops_nv.py
+  - Built ~400-line NVGPUIface class in tinygrad ops_nv.py
   - Translates 10 RM rm_alloc classes to nvgpu equivalents (or NOPs)
   - Translates 6 RM rm_control calls to nvgpu equivalents
   - Root cause of system freeze: passing 3MB dmabuf to SETUP_BIND causes
@@ -120,10 +120,10 @@ Phase 4: TegraIface Integration                                 NV=1 working
       v
  tinygrad runtime (ops_nv.py)
       |
-      |  _select_iface() detects /dev/nvgpu/igpu0/ctrl --> TegraIface
+      |  _select_iface() detects /dev/nvgpu/igpu0/ctrl --> NVGPUIface
       |
       v
- TegraIface.__init__()
+ NVGPUIface.__init__()
       |
       |  1. open /dev/nvmap            nvmap_fd
       |  2. open /dev/nvgpu/igpu0/ctrl ctrl_fd
@@ -135,7 +135,7 @@ Phase 4: TegraIface Integration                                 NV=1 working
       |  8. mmap ctrl fd               doorbell page at offset 0x90
       |
       v
- TegraIface.alloc() -- for each tensor buffer
+ NVGPUIface.alloc() -- for each tensor buffer
       |
       |  nvmap CREATE --> ALLOC (INNER_CACHEABLE) --> GET_FD --> mmap (CPU)
       |  MAP_BUFFER_EX (GPU VA)
@@ -172,7 +172,7 @@ Phase 4: TegraIface Integration                                 NV=1 working
  |   tinygrad NV=1                                  tinygrad NV=1                   |
  |       |                                              |                           |
  |       v                                              v                           |
- |   NVKIface / PCIIface                           TegraIface                       |
+ |   NVKIface / PCIIface                           NVGPUIface                       |
  |       |                                              |                           |
  |   +---+--------------------+                    +----+----------------------+    |
  |   |  nvidia.ko             |                    |  nvgpu.ko                 |    |
@@ -571,7 +571,7 @@ Orin). The specific GPU class numbers, SM versions, and QMD versions differ:
 - Xavier: gv11b, Volta, SM 7.2, QMD V02
 - Orin: ga10b, Ampere, SM 8.7, QMD V03
 - Thor (JetPack 7): will use nvidia-uvm like desktop (different driver model)
-The TegraIface architecture should work on Xavier/Orin with class number changes.
+The NVGPUIface architecture should work on Xavier/Orin with class number changes.
 
 ### Q: What is the nvgpu object model?
 
@@ -1038,7 +1038,7 @@ Complete list of ioctls that tinygrad NV=1 calls on Jetson Orin AGX during start
 Every ioctl runs once (or once per channel / per buffer). Zero ioctls in the hot
 path — after setup, the entire dispatch loop is pure MMIO + shared-memory writes.
 
-Source: `tegradev.py` (TegraIface) and `ops_nv.py` (NVDevice.__init__ + _new_gpu_fifo)
+Source: `nvgpudev.py` (NVGPUIface) and `ops_nv.py` (NVDevice.__init__ + _new_gpu_fifo)
 
 ```text
   ── IOCTL REFERENCE (call order during NVDevice.__init__) ────────────
@@ -1046,12 +1046,12 @@ Source: `tegradev.py` (TegraIface) and `ops_nv.py` (NVDevice.__init__ + _new_gpu
   fd type         ioctl                       purpose
   ─────────────────────────────────────────────────────────────────────
 
-  (1) OPEN DEVICES  [TegraIface.__init__]
+  (1) OPEN DEVICES  [NVGPUIface.__init__]
 
       -              open("/dev/nvmap")          → nvmap_fd
       -              open("/dev/nvgpu/igpu0/ctrl") → ctrl_fd
 
-  (2) DISCOVER GPU  [TegraIface.__init__]
+  (2) DISCOVER GPU  [NVGPUIface.__init__]
 
       ctrl_fd  'G'   GET_CHARACTERISTICS (nr 5)  arch, SM 8.7, class IDs,
                                                   VA bits, max GPFIFO entries
@@ -1063,7 +1063,7 @@ Source: `tegradev.py` (TegraIface) and `ops_nv.py` (NVDevice.__init__ + _new_gpu
                                                   (shared_mem @ 0xFE0000_0000,
                                                    local_mem  @ 0xFD0000_0000)
 
-  (4) ALLOCATE MEMORY  [TegraIface.alloc, repeated per buffer]
+  (4) ALLOCATE MEMORY  [NVGPUIface.alloc, repeated per buffer]
       (gpfifo_area, notifiers ×2, ring ×2, userd ×2, cmdq_page,
        signal page, kernargs buf, 32 copy bufs = ~40 buffers total)
 

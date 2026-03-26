@@ -87,7 +87,7 @@ NV=1 JITBEAM=2 python3 edge-deploy/edge_optimize.py --fusion
 Every project follows the same principles:
 
 1. **Pure tinygrad** — No PyTorch, TensorFlow, or TensorRT dependencies
-2. **NV backend first** — Designed for Jetson's TegraIface/HCQ path
+2. **NV backend first** — Designed for Jetson's NVGPUIface/HCQ path
 3. **Self-contained** — Synthetic data, no downloads (models use random weights)
 4. **Benchmarkable** — Every script has `--bench` for NV vs CUDA comparison
 5. **Educational** — Extensive docstrings explain the math and architecture
@@ -106,6 +106,6 @@ The Orin AGX 64GB has unique characteristics for ML:
 | FP16 | 2× tensor throughput | Quantize everything |
 
 **Key insight**: The unified memory means zero-copy between CPU and GPU.
-This is why the NV backend (which uses TegraIface for direct MMIO) is
+This is why the NV backend (which uses NVGPUIface for direct MMIO) is
 faster than the CUDA backend (which goes through the CUDA runtime) for
 bandwidth-bound workloads.
