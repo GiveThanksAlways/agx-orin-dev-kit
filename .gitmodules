@@ -7,3 +7,6 @@
 [submodule "external/libinfer"]
 	path = external/libinfer
 	url = git@github.com:GiveThanksAlways/libinfer.git
+[submodule "external/libsbf-rs"]
+	path = external/libsbf-rs
+	url = https://github.com/saronic-technologies/libsbf-rs.git
