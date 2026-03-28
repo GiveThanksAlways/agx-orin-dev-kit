@@ -1,6 +1,6 @@
 # Known Issues and Future Work
 
-Observations from the full code review. Nothing here blocks the current use case (Saronic's fixed-resolution 3-model YOLOv8 pipeline), but worth tracking.
+Observations from the full code review. Nothing here blocks the demo benchmark use case (fixed-resolution 3-model YOLOv8 pipeline in `saronic_demo_pipeline`), but worth tracking.
 
 ---
 
@@ -8,7 +8,7 @@ Observations from the full code review. Nothing here blocks the current use case
 
 When `mGraphCache` hits `kMaxCachedGraphs` (8), `invalidate_cuda_graph()` destroys the entire cache. If a model encounters 9+ distinct input shapes, the cache thrashes: capture → fill → flush → re-capture. Each capture costs ~1–5 ms.
 
-**Saronic impact:** None. Fixed resolution = 1 entry per engine, never evicts.
+**Demo benchmark impact:** None. Fixed resolution = 1 entry per engine, never evicts.
 
 **If needed:** Replace with LRU (`std::list<pair<ShapeKey, CachedGraph>>` + `unordered_map<ShapeKey, list::iterator>`) for O(1) lookup and eviction.
 
@@ -16,15 +16,15 @@ When `mGraphCache` hits `kMaxCachedGraphs` (8), `invalidate_cuda_graph()` destro
 
 `capture_cuda_graph(int batch_size)` applies the value to `dynamicDimIndex`, which could be any dimension — not necessarily batch. For a model with dynamic sequence length at d[2], `capture_cuda_graph(512)` sets d[2]=512. Correct behavior, misleading name.
 
-**Saronic impact:** None (YOLOv8's dynamic dim is batch).
+**Demo impact:** None (YOLOv8's dynamic dim is batch).
 
 **Fix:** Rename to `dynamic_dim_value` or accept a map of dimension overrides.
 
 ## 3. Duplicated Input Processing
 
-`infer()` and `infer_cuda_graph()` share ~25 lines of near-identical input iteration code (shape setting, H2D copy). A bug fix in one path could be missed in the other.
+`infer()` and `infer_cuda_graph()` share ~25 lines of near-identical input iteration code (shape setting, H2D copy). This already caused a real divergence: `infer_cuda_graph()` was missing the bounds validation that `infer()` had, and we had to add it separately in `5d62197`. The structural issue that enabled the drift remains.
 
-**Fix:** Extract a private `prepare_inputs()` helper returning the `ShapeKey`.
+**Fix:** Extract a private `prepare_inputs()` helper returning the `ShapeKey`. A single function means the fix applies to both paths automatically.
 
 ## 4. Multiple Dynamic Dimensions Not Supported
 
@@ -32,7 +32,7 @@ If an input has >1 dynamic dim, `infer_cuda_graph()` only captures the first `-1
 
 The explicit `capture_cuda_graph()` similarly patches only the first `-1`.
 
-**Saronic impact:** None (YOLOv8 has one dynamic dim per input).
+**Demo impact:** None (YOLOv8 has one dynamic dim per input).
 
 **Severity:** Correctness bug for models with multiple dynamic dims. Fix before supporting such models: remove the `break`, iterate all dimensions, push all dynamic values into the key.
 
@@ -46,13 +46,13 @@ The explicit `capture_cuda_graph()` similarly patches only the first `-1`.
 
 `load()` and `capture_cuda_graph()` throw exceptions. `infer()` / `infer_cuda_graph()` return optionals. `_get_input_shape_profiles()` returns empty vec on error. From Rust they all look the same (CXX converts throws to `Result::Err`), but direct C++ callers would find this inconsistent.
 
-**Saronic impact:** None — consumed through Rust API only.
+**Demo impact:** None — consumed through Rust API only.
 
 ## 7. No `cudaGraphExecUpdate` Path
 
 Shape changes trigger full destroy + re-capture. `cudaGraphExecUpdate()` can update an executable graph in-place if topology is unchanged — faster than destroy + reinstantiate.
 
-**Saronic impact:** None with fixed shapes.
+**Demo impact:** None with fixed shapes.
 
 **Future:** Try update first, fall back to full re-capture if topology changed.
 
@@ -81,7 +81,7 @@ Not issues — natural next steps:
 
 ## Summary
 
-| # | Item | Severity | Saronic Impact | Action |
+| # | Item | Severity | Demo Impact | Action |
 |---|------|----------|----------------|--------|
 | 1 | Cache eviction all-or-nothing | Medium | None (fixed shapes) | LRU if shapes vary |
 | 2 | `batch_size` param misleading | Low | None | Rename in next API pass |
@@ -94,4 +94,4 @@ Not issues — natural next steps:
 | 9 | Shared logger | Low | Cosmetic | Add model name to logs |
 | 10 | Future work | — | — | Multi-stream, async readback, pools |
 
-For Saronic's fixed-resolution 3-model YOLOv8 pipeline, none of these are blockers. Item 4 is the only correctness concern, and it only affects models with multiple dynamic dims (not YOLOv8). Production-ready for the stated use case.
+For the fixed-resolution 3-model YOLOv8 demo benchmark, none of these are blockers. Item 4 is the only correctness concern, and it only affects models with multiple dynamic dims (not YOLOv8). Production-ready for the stated use case.

@@ -1,6 +1,6 @@
 # Examples — Code Review
 
-Three new example binaries, registered in `Cargo.toml` as `[[example]]` entries.
+Four example binaries, registered in `Cargo.toml` as `[[example]]` entries.
 
 ---
 
@@ -182,3 +182,55 @@ Each test creates two engines: reference (`infer()`) and test (graph API). Same 
 Test 2 validates Direct I/O path produces same outputs as high-level API. Test 3 exercises `invalidate_cuda_graph()` → re-capture cycle.
 
 Each repeat uses a different seed for input variety. Reports first 5 mismatches without flooding output. Exits non-zero on failure (CI-friendly).
+
+---
+
+## test_d2d_and_direct_io.rs
+
+**Purpose:** Validates the Direct I/O buffer path and the device-to-device pipeline against a stock `infer()` golden reference. Added in `5d62197` alongside the input validation and stream sync fixes.
+
+CLI: `--path <engine> --atol --rtol --repeats`
+
+### Test 1: Direct I/O round-trip
+
+Two engines: one runs `infer()` as the golden reference, the other uses `write_input_buffer` → `run_cuda_graph` → `read_output_buffer`. Same deterministic inputs, output comparison with `atol=1e-5, rtol=1e-4`.
+
+The interesting line here:
+
+```rust
+// Buffer may be max-shape sized; golden is actual output size
+actual.truncate(expected.len());
+```
+
+`get_output_buffer_size()` returns the max-profile allocation, but the actual inference output may be smaller if batch < max. `infer()` returns the correctly-sized buffer; Direct I/O returns the full allocation. Truncating before comparison is the right move.
+
+### Test 2: D2D chain
+
+Two engines (A and B) for the same model.
+
+1. Run engine A with `infer()` to populate A's input buffers and get golden output
+2. `get_input_device_ptr()` on A, `write_input_from_device()` on B — D2D copy A’s inputs to B's buffers
+3. `sync_inference_stream()` on A first — `infer()` launched on A's stream; the D2D copy runs on B's stream and must not start reading A's buffer before A is done writing it
+4. Run B's captured graph, compare outputs
+
+The stream sync on A (step 3) is subtle and correct. Without it, the D2D copy on B's stream could race with A's inference stream still writing the input buffer.
+
+### Test 3: Buffer size queries
+
+Verifies `get_input_buffer_size()` and `get_output_buffer_size()` return non-zero values for every tensor, and that all device pointers from `get_input_device_ptr()` / `get_output_device_ptr()` are non-null and distinct. The distinctness check catches bugs where two indices map to the same buffer.
+
+### Test 4: Bounds rejection
+
+Calls `write_input_buffer(num_inputs + 10, ...)`, `read_output_buffer(num_outputs + 10, ...)`, and both device pointer getters with out-of-range indices. Expects all four to return `Err`. Verifies the error paths gate on correct bound checks, not on accidental CUDA errors downstream.
+
+### bytemuck_cast_slice
+
+Same `unsafe` byte-to-f32 reinterpretation used in `test_cuda_graph_correctness.rs`, with an explicit SAFETY comment this time:
+
+```rust
+/// SAFETY: TensorRT output buffers are 256-byte aligned from cudaMalloc,
+/// and Vec<u8> from new_output_buffer is heap-allocated (aligned).
+fn bytemuck_cast_slice(bytes: &[u8]) -> &[f32] { ... }
+```
+
+Documenting the invariant that justifies the cast.

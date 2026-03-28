@@ -21,7 +21,7 @@ New: `InputShapeProfile` — CXX bridge struct exposing per-input min/opt/max sh
 
 Minor cleanup from upstream. `RUST_LOG` parsing slightly tightened but behavior is identical. The real fix is in the constructor (engine.cpp) where `std::call_once` replaces the racy `spdlog::get()` guard.
 
-## Inference Methods (lines 78–88)
+## Inference Methods (lines 78–90)
 
 ```cpp
 rust::Vec<OutputTensor> infer(const rust::Vec<InputTensor> &input);
@@ -34,7 +34,7 @@ rust::Vec<OutputTensor> infer_cuda_graph(const rust::Vec<InputTensor> &input);
 
 Separate methods instead of a mode flag keeps each path's code clean.
 
-## Explicit CUDA Graph API (lines 90–107)
+## Explicit CUDA Graph API (lines 92–108)
 
 ```cpp
 void capture_cuda_graph(int32_t batch_size);
@@ -61,7 +61,7 @@ let outputs = engine.infer_cuda_graph(&inputs);
 - `run_cuda_graph()` / `run_cuda_graph_async()` — Replay. Sync variant blocks; async returns immediately (caller must `sync_inference_stream()` before reading).
 - `invalidate_cuda_graph()` — Destroys current graph + clears shape cache. Needed for re-capture with different shapes.
 
-## Tensor Metadata (lines 109–114)
+## Tensor Metadata (lines 110–116)
 
 ```cpp
 rust::Vec<TensorInfo> get_input_dims() const;
@@ -75,7 +75,7 @@ size_t get_num_outputs() const { return mOutputIndices.size(); }
 
 `get_num_inputs()` / `get_num_outputs()` — O(1) via pre-computed index vectors. Upstream iterated all tensors checking `ioMode`.
 
-## Direct I/O + Device Pointers (lines 116–131)
+## Direct I/O + Device Pointers (lines 118–140)
 
 ```cpp
 // Direct I/O
@@ -100,11 +100,11 @@ All new.
 
 `uintptr_t` crosses CXX as `usize` in Rust. Only the C++ side casts back to `void*` for `cudaMemcpyAsync`. Standard pattern for device pointers across FFI.
 
-## Private: `bindTensorAddresses()` (line 133)
+## Private: `bindTensorAddresses()` (line 145)
 
 Called once during `load()`. Sets every tensor's GPU pointer via `setTensorAddress()`. Buffer pointers never move after allocation, so this eliminates the per-call `setTensorAddress` loop upstream ran inside `infer()`.
 
-## TensorMetadata Struct (lines 143–164)
+## TensorMetadata Struct (lines 148–161)
 
 Upstream had: `name`, `ioMode`, `dataType`, `dataTypeSize`, `dims`.
 
@@ -115,7 +115,7 @@ Added:
 - `dynamicDimIndex` — Which dim is dynamic (e.g., batch = dim 0). Throws if >1 dynamic dim — resolving multiple unknowns from a byte count is ambiguous.
 - `staticByteCount` — Product of all non-dynamic dims × dtype size. Hot-path shape inference: `dynamicDimValue = inputBytes / staticByteCount`. One integer division, zero heap allocation. Upstream looped through all dims doing batch-size arithmetic every frame.
 
-## Index Vectors (lines 166–169)
+## Index Vectors (lines 163–165)
 
 ```cpp
 std::vector<size_t> mInputIndices;
@@ -124,11 +124,11 @@ std::vector<size_t> mOutputIndices;
 
 Pre-computed logical I/O index → `mTensorMetadata` index mapping. O(1) instead of O(N) filtering by `ioMode`.
 
-## Buffer Bookkeeping (lines 171–175)
+## Buffer Bookkeeping (lines 167–169)
 
 `mBufferSizes` (new) — allocated byte size per buffer. Needed for bounds checking in `write_input_buffer()` and for reporting sizes to Rust via `get_input_buffer_size()`.
 
-## CUDA Graph State (lines 195–218)
+## CUDA Graph State (lines 185–208)
 
 **Single-graph mode** (explicit API):
 ```cpp
@@ -148,7 +148,7 @@ Maps input shape combinations to captured graphs. Different batch sizes each get
 
 Two systems because: explicit API is for fixed-shape production use; cache is for development/testing with varying batch sizes.
 
-## Remaining State (lines 220–228)
+## Remaining State (lines 210–219)
 
 - `mLastInputShapes` — Shape cache. `setInputShape()` only called when shape actually changed. For fixed-batch inference, fires once on first frame then never again.
 - `sLoggerInitFlag` — `std::once_flag` for thread-safe logger init, replacing upstream's racy `spdlog::get()` check.

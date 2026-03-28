@@ -1,10 +1,10 @@
 # lib.rs — Code Review
 
-Rust↔C++ FFI bridge. 227 → 292 lines. This is the public Rust API for libinfer consumers.
+Rust↔C++ FFI bridge. 227 → 291 lines. This is the public Rust API for libinfer consumers.
 
 ---
 
-## CXX Bridge — Shared Types (lines 42–97)
+## CXX Bridge — Shared Types (lines 42–102)
 
 ### TensorDataType
 
@@ -41,7 +41,7 @@ Replaces upstream's flat `Vec<u32>` batch dims. Per-input min/opt/max shape prof
 
 Unchanged.
 
-## extern "Rust" Block (lines 99–103)
+## extern "Rust" Block (lines 104–107)
 
 ```rust
 fn new_output_buffer(size: usize) -> Vec<u8>;
@@ -49,7 +49,7 @@ fn new_output_buffer(size: usize) -> Vec<u8>;
 
 Unchanged. C++ calls into Rust's allocator to create output buffers. The returned `Vec<u8>` is Rust-owned — when it crosses back as part of an `OutputTensor`, there's no double-free since Rust's allocator created it.
 
-## unsafe extern "C++" Block (lines 105–199)
+## unsafe extern "C++" Block (lines 109–197)
 
 All C++ method declarations for Rust.
 
@@ -118,11 +118,11 @@ fn write_input_from_device(self: Pin<&mut Engine>, index: usize,
 
 CXX maps `uintptr_t` ↔ `usize`. On the Rust side, `usize` can't be accidentally dereferenced — you'd need an explicit unsafe cast.
 
-## Re-exports (lines 201–210)
+## Re-exports (lines 200–208)
 
-Added `InputShapeProfile` to exports. All CXX bridge types available as `libinfer::*`.
+Added `InputShapeProfile` and `Engine` to the `pub use` block. `Engine` was previously accessed via a separate `use crate::ffi::Engine` that didn't re-export it — external consumers who imported `libinfer::Engine` directly would get a compilation error. Fixed in `5d62197`. All CXX bridge types are now available as `libinfer::*`.
 
-## Pure Rust Types (lines 212–225)
+## Pure Rust Types (lines 212–234)
 
 ### ShapeProfile
 
@@ -132,7 +132,7 @@ Rust-native mirror of `InputShapeProfile`. `get_input_shape_profiles()` converts
 
 Unchanged. Backward-compatible batch range type.
 
-## Engine Impl Block (lines 237–278)
+## Engine Impl Block (lines 236–281)
 
 ### `Engine::new()`
 
@@ -146,7 +146,7 @@ Converts `Vec<InputShapeProfile>` (CXX) → `Vec<ShapeProfile>` (Rust). Field-by
 
 Finds the first dynamic input, uses its d[0] as the batch range. Falls back to `(1, 1, 1)` for fully-static engines. Same return type as upstream (`BatchDims`), same semantics for single-dynamic-input models. Only differs for multi-input heterogeneous models (which upstream didn't handle correctly).
 
-## new_output_buffer() (lines 280–283)
+## new_output_buffer() (lines 284–286)
 
 ```rust
 fn new_output_buffer(size: usize) -> Vec<u8> {
@@ -156,7 +156,7 @@ fn new_output_buffer(size: usize) -> Vec<u8> {
 
 Called from C++ to allocate Rust-owned output buffers. Zero-filled.
 
-## Send impl (lines 285–288)
+## Send impl (lines 288–291)
 
 ```rust
 unsafe impl Send for ffi::Engine {}
