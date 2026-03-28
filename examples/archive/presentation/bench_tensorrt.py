@@ -78,7 +78,7 @@ def _export_mlp_onnx(hidden_dims, weights_npz_path, onnx_path, use_fp16=True, ba
     """Generate ONNX for an MLP."""
     import onnx
     from onnx import helper, TensorProto, numpy_helper
-    from models import IN_DIM, OUT_DIM
+    from examples.archive.presentation.models import IN_DIM, OUT_DIM
 
     np_dtype = np.float16 if use_fp16 else np.float32
     onnx_dtype = TensorProto.FLOAT16 if use_fp16 else TensorProto.FLOAT
@@ -121,7 +121,7 @@ def _export_cnn_onnx(conv_config, mlp_head_dims, weights_npz_path, onnx_path, us
     """Generate ONNX for a 1D-CNN."""
     import onnx
     from onnx import helper, TensorProto, numpy_helper
-    from models import IN_DIM, OUT_DIM, SEQ_LEN
+    from examples.archive.presentation.models import IN_DIM, OUT_DIM, SEQ_LEN
 
     np_dtype = np.float16 if use_fp16 else np.float32
     onnx_dtype = TensorProto.FLOAT16 if use_fp16 else TensorProto.FLOAT
@@ -194,7 +194,7 @@ def _export_hybrid_onnx(conv_config, mlp_head_dims, weights_npz_path, onnx_path,
     """Generate ONNX for a hybrid CNN+MLP."""
     import onnx
     from onnx import helper, TensorProto, numpy_helper
-    from models import IN_DIM, OUT_DIM, SEQ_LEN
+    from examples.archive.presentation.models import IN_DIM, OUT_DIM, SEQ_LEN
 
     np_dtype = np.float16 if use_fp16 else np.float32
     onnx_dtype = TensorProto.FLOAT16 if use_fp16 else TensorProto.FLOAT
@@ -425,7 +425,7 @@ def bench_trt_mlp(name, hidden_dims, weights_path, warmup=50, n_iters=10000, use
 
 def bench_trt_cnn(name, conv_config, mlp_head_dims, weights_path, warmup=50, n_iters=10000, use_fp16=True, use_tf32=False, batch_size=1):
     """Benchmark 1D-CNN in TensorRT."""
-    from models import IN_DIM, SEQ_LEN
+    from examples.archive.presentation.models import IN_DIM, SEQ_LEN
     prec = "tf32" if use_tf32 else ("fp16" if use_fp16 else "fp32")
     bs_tag = f"_b{batch_size}" if batch_size != 1 else ""
     onnx_dir, engine_dir = _ensure_dirs(weights_path)
@@ -452,7 +452,7 @@ def bench_trt_cnn(name, conv_config, mlp_head_dims, weights_path, warmup=50, n_i
 
 def bench_trt_hybrid(name, conv_config, mlp_head_dims, weights_path, warmup=50, n_iters=10000, use_fp16=True, use_tf32=False, batch_size=1):
     """Benchmark hybrid CNN+MLP in TensorRT."""
-    from models import IN_DIM, SEQ_LEN
+    from examples.archive.presentation.models import IN_DIM, SEQ_LEN
     prec = "tf32" if use_tf32 else ("fp16" if use_fp16 else "fp32")
     bs_tag = f"_b{batch_size}" if batch_size != 1 else ""
     onnx_dir, engine_dir = _ensure_dirs(weights_path)

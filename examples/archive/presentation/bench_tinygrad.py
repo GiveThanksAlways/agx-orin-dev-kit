@@ -46,7 +46,7 @@ def bench_nv_mlp(name, hidden_dims, seed=42, warmup=50, n_iters=10000, use_fp16=
 
     Returns (times_us_list, params_count).
     """
-    from models import IN_DIM, OUT_DIM, build_tinygrad_mlp
+    from examples.archive.presentation.models import IN_DIM, OUT_DIM, build_tinygrad_mlp
 
     np_dtype = np.float16 if use_fp16 else np.float32
     tg_dtype = dtypes.float16 if use_fp16 else dtypes.float32
@@ -104,7 +104,7 @@ def bench_nv_mlp(name, hidden_dims, seed=42, warmup=50, n_iters=10000, use_fp16=
 
 def bench_nv_cnn(name, conv_config, mlp_head_dims, seed=42, warmup=50, n_iters=10000, use_fp16=True, batch_size=1):
     """Benchmark a 1D-CNN on tinygrad NV=1 using direct memory access."""
-    from models import IN_DIM, OUT_DIM, SEQ_LEN, build_tinygrad_cnn
+    from examples.archive.presentation.models import IN_DIM, OUT_DIM, SEQ_LEN, build_tinygrad_cnn
 
     np_dtype = np.float16 if use_fp16 else np.float32
     tg_dtype = dtypes.float16 if use_fp16 else dtypes.float32
@@ -156,7 +156,7 @@ def bench_nv_hybrid(name, conv_config, mlp_head_dims, seed=42, warmup=50, n_iter
 
     Two static inputs: imu_window (temporal) + current_state (instantaneous).
     """
-    from models import IN_DIM, OUT_DIM, SEQ_LEN, build_tinygrad_hybrid
+    from examples.archive.presentation.models import IN_DIM, OUT_DIM, SEQ_LEN, build_tinygrad_hybrid
 
     np_dtype = np.float16 if use_fp16 else np.float32
     tg_dtype = dtypes.float16 if use_fp16 else dtypes.float32

@@ -26,7 +26,7 @@ from pathlib import Path
 # Ensure this directory is on PYTHONPATH for local imports
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from models import (
+from examples.archive.presentation.models import (
     MLP_CONFIGS, CNN_CONFIGS, HYBRID_CONFIGS,
     IN_DIM, OUT_DIM, SEQ_LEN,
     export_mlp_onnx, export_cnn_onnx, export_hybrid_onnx,
@@ -106,7 +106,7 @@ def print_comparison(nv_times, label, hp_times=None, trt_times=None):
 
 def run_mlp_benchmarks(args):
     """Run MLP benchmarks across all sizes."""
-    from bench_tinygrad import bench_nv_mlp
+    from examples.archive.presentation.bench_tinygrad import bench_nv_mlp
     results = []
     use_fp16 = args.use_fp16
     use_tf32 = args.use_tf32
@@ -151,7 +151,7 @@ def run_mlp_benchmarks(args):
             if not args.skip_hotpath:
                 print(f"\n  [C GPU Hot Path {prec_label}]")
                 try:
-                    from bench_c_hot_path import bench_c_mlp
+                    from examples.archive.presentation.bench_c_hot_path import bench_c_mlp
                     hp_times, _ = bench_c_mlp(
                         name, hidden_dims, warmup=args.warmup, n_iters=args.iters,
                         use_fp16=use_fp16, batch_size=batch_size)
@@ -167,7 +167,7 @@ def run_mlp_benchmarks(args):
             if not args.skip_tensorrt:
                 print(f"\n  [TensorRT {prec_label}]")
                 try:
-                    from bench_tensorrt import bench_trt_mlp
+                    from examples.archive.presentation.bench_tensorrt import bench_trt_mlp
                     trt_times, _ = bench_trt_mlp(
                         name, hidden_dims, str(weight_path),
                         warmup=args.warmup, n_iters=args.iters,
@@ -187,7 +187,7 @@ def run_mlp_benchmarks(args):
 
 def run_cnn_benchmarks(args):
     """Run 1D-CNN benchmarks."""
-    from bench_tinygrad import bench_nv_cnn
+    from examples.archive.presentation.bench_tinygrad import bench_nv_cnn
     results = []
     use_fp16 = args.use_fp16
     use_tf32 = args.use_tf32
@@ -230,7 +230,7 @@ def run_cnn_benchmarks(args):
             if not args.skip_hotpath:
                 print(f"\n  [C GPU Hot Path {prec_label}]")
                 try:
-                    from bench_c_hot_path import bench_c_cnn
+                    from examples.archive.presentation.bench_c_hot_path import bench_c_cnn
                     hp_times, _ = bench_c_cnn(
                         name, conv_layers, mlp_head, warmup=args.warmup, n_iters=args.iters,
                         use_fp16=use_fp16, batch_size=batch_size)
@@ -245,7 +245,7 @@ def run_cnn_benchmarks(args):
             if not args.skip_tensorrt:
                 print(f"\n  [TensorRT {prec_label}]")
                 try:
-                    from bench_tensorrt import bench_trt_cnn
+                    from examples.archive.presentation.bench_tensorrt import bench_trt_cnn
                     trt_times, _ = bench_trt_cnn(
                         name, conv_layers, mlp_head, str(weight_path),
                         warmup=args.warmup, n_iters=args.iters,
@@ -264,7 +264,7 @@ def run_cnn_benchmarks(args):
 
 def run_hybrid_benchmarks(args):
     """Run Hybrid CNN+MLP benchmarks."""
-    from bench_tinygrad import bench_nv_hybrid
+    from examples.archive.presentation.bench_tinygrad import bench_nv_hybrid
     results = []
     use_fp16 = args.use_fp16
     use_tf32 = args.use_tf32
@@ -307,7 +307,7 @@ def run_hybrid_benchmarks(args):
             if not args.skip_hotpath:
                 print(f"\n  [C GPU Hot Path {prec_label}]")
                 try:
-                    from bench_c_hot_path import bench_c_hybrid
+                    from examples.archive.presentation.bench_c_hot_path import bench_c_hybrid
                     hp_times, _ = bench_c_hybrid(
                         name, conv_layers, mlp_head, warmup=args.warmup, n_iters=args.iters,
                         use_fp16=use_fp16, batch_size=batch_size)
@@ -322,7 +322,7 @@ def run_hybrid_benchmarks(args):
             if not args.skip_tensorrt:
                 print(f"\n  [TensorRT {prec_label}]")
                 try:
-                    from bench_tensorrt import bench_trt_hybrid
+                    from examples.archive.presentation.bench_tensorrt import bench_trt_hybrid
                     trt_times, _ = bench_trt_hybrid(
                         name, conv_layers, mlp_head, str(weight_path),
                         warmup=args.warmup, n_iters=args.iters,

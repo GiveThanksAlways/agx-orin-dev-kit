@@ -8,6 +8,10 @@ examples/tinygrad/l4t-sources/Linux_for_Tegra/source/kernel_oot_modules_src.tbz2
 
 *.so
 *.o
+*.log
+
+# Terminal history / scratch dumps
+terminal-history*.txt
 
 # Presentation benchmark artifacts
 examples/presentation/engines/

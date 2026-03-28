@@ -89,6 +89,8 @@
           NVJITLINK_PATH = "${pkgs.lib.getLib cuda.libnvjitlink}/lib/libnvJitLink.so";
           # System libs (tinygrad loads libc via ctypes for io_uring/mmap/etc.):
           LIBC_PATH = "${pkgs.glibc}/lib/libc.so.6";
+          # Autogen support: tinygrad's autogen uses libclang to parse C headers
+          LIBCLANG_PATH = "${pkgs.lib.getLib pkgs.llvmPackages.libclang}/lib/libclang.so";
 
           # LD_LIBRARY_PATH is still needed so the dynamic linker can resolve
           # transitive dependencies (e.g. libcudart, libcublas, libstdc++).

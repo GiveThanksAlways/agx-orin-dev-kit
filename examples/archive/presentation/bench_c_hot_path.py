@@ -190,7 +190,7 @@ def bench_c_mlp(name, hidden_dims, seed=42, warmup=50, n_iters=10000, use_fp16=T
         print(f"  SKIP: hot_path.so not available")
         return None, 0
 
-    from models import IN_DIM, OUT_DIM, build_tinygrad_mlp
+    from examples.archive.presentation.models import IN_DIM, OUT_DIM, build_tinygrad_mlp
     from export_graph import export_hot_path_config
 
     np_dtype = np.float16 if use_fp16 else np.float32
@@ -239,7 +239,7 @@ def bench_c_cnn(name, conv_config, mlp_head_dims, seed=42, warmup=50, n_iters=10
         print(f"  SKIP: hot_path.so not available")
         return None, 0
 
-    from models import IN_DIM, OUT_DIM, SEQ_LEN, build_tinygrad_cnn
+    from examples.archive.presentation.models import IN_DIM, OUT_DIM, SEQ_LEN, build_tinygrad_cnn
     from export_graph import export_hot_path_config
 
     np_dtype = np.float16 if use_fp16 else np.float32
@@ -287,7 +287,7 @@ def bench_c_hybrid(name, conv_config, mlp_head_dims, seed=42, warmup=50, n_iters
         print(f"  SKIP: hot_path.so not available")
         return None, 0
 
-    from models import IN_DIM, OUT_DIM, SEQ_LEN, build_tinygrad_hybrid
+    from examples.archive.presentation.models import IN_DIM, OUT_DIM, SEQ_LEN, build_tinygrad_hybrid
     from export_graph import export_hot_path_config
 
     np_dtype = np.float16 if use_fp16 else np.float32

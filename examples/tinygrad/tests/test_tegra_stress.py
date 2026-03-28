@@ -11,7 +11,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(__file__))
 from dmesg_checker import DmesgChecker
 
-os.environ.setdefault("NV", "1")
+os.environ.setdefault("DEV", "NV")
 
 from tinygrad import Tensor, Device, dtypes
 from tinygrad.helpers import getenv
