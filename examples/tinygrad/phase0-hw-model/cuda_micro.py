@@ -70,6 +70,37 @@ class CudaDevice:
     def memset(self, ptr, value, nbytes):
         _check_cu(_cuda.cuMemsetD8_v2(ptr, c_int(value), c_size_t(nbytes)), "cuMemsetD8")
 
+    def malloc_managed(self, nbytes, attach_global=True):
+        """Allocate managed (unified) memory accessible from both CPU and GPU.
+        CU_MEM_ATTACH_GLOBAL = 1, CU_MEM_ATTACH_HOST = 2."""
+        ptr = c_void_p()
+        flags = 1 if attach_global else 2  # CU_MEM_ATTACH_GLOBAL / HOST
+        _check_cu(_cuda.cuMemAllocManaged(byref(ptr), c_size_t(nbytes), c_uint(flags)),
+                  "cuMemAllocManaged")
+        return ptr
+
+    def malloc_host_mapped(self, nbytes):
+        """Allocate pinned host memory mapped into GPU address space (zero-copy).
+        Returns (host_ptr, dev_ptr). Safe for concurrent CPU+GPU access on Jetson.
+        Use cuMemFreeHost(host_ptr) to free."""
+        host_ptr = c_void_p()
+        CU_MEMHOSTALLOC_DEVICEMAP = 0x02
+        _check_cu(_cuda.cuMemHostAlloc(byref(host_ptr), c_size_t(nbytes),
+                                        c_uint(CU_MEMHOSTALLOC_DEVICEMAP)),
+                  "cuMemHostAlloc")
+        dev_ptr = c_void_p()
+        _check_cu(_cuda.cuMemHostGetDevicePointer_v2(byref(dev_ptr), host_ptr, c_uint(0)),
+                  "cuMemHostGetDevicePointer")
+        return host_ptr, dev_ptr
+
+    def free_host(self, host_ptr):
+        """Free pinned host memory allocated with malloc_host_mapped."""
+        _check_cu(_cuda.cuMemFreeHost(host_ptr), "cuMemFreeHost")
+
+    def managed_ptr_as_host(self, ptr, nbytes):
+        """Return a ctypes array backed by the managed pointer for CPU access."""
+        return (ctypes.c_char * nbytes).from_address(ptr.value)
+
     def htod(self, dst, src_bytes):
         """Copy bytes (a bytes object) to device pointer."""
         buf = (ctypes.c_char * len(src_bytes))(*src_bytes)

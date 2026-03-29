@@ -11,7 +11,8 @@ delegates to the original beam_search(). This avoids reimplementing the
 search loop and stays resilient to upstream changes.
 
 Usage:
-    DEV=NV BEAM=2 python3 beam_instrument.py          # self-test
+    # Inside nix shell: cd examples/tinygrad && nix develop && cd phase0-hw-model
+    NV=1 BEAM=2 python3 beam_instrument.py          # self-test
     # Or from your own script:
     from beam_instrument import install_hook, get_training_pairs
     install_hook()
@@ -23,7 +24,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
-TINYGRAD_ROOT = os.path.join(os.path.dirname(__file__), '..', '..', 'external', 'tinygrad')
+TINYGRAD_ROOT = os.path.join(os.path.dirname(__file__), '..', '..', '..', 'external', 'tinygrad')
 if os.path.isdir(TINYGRAD_ROOT):
     sys.path.insert(0, TINYGRAD_ROOT)
 
@@ -46,6 +47,9 @@ class CandidateRecord:
     local_size: list[int] | None
     actual_time_s: float   # best of cnt runs
     compile_time_s: float
+    regs_per_thread: int = 32    # Gap #3: from cuFuncGetAttribute
+    smem_bytes: int = 0          # Gap #3: from cuFuncGetAttribute
+    uses_tensor_cores: bool = False  # Gap #4: detected from opts/has_tc
 
 @dataclass
 class SearchRecord:
@@ -88,8 +92,29 @@ def _hooked_time_program(p, lib, var_vals, rawbufs, **kwargs):
     lds_val = sym_infer(est.lds, var_vals) if hasattr(est.lds, 'ssimplify') else int(est.lds)
     mem_val = sym_infer(est.mem, var_vals) if hasattr(est.mem, 'ssimplify') else int(est.mem)
 
+    # --- Gap #3: Extract register count and shared memory from compiled kernel ---
+    regs_per_thread = 32  # default
+    smem_bytes = 0
+    try:
+        # Try to get function attributes from the compiled library
+        if hasattr(lib, 'func') and hasattr(lib.func, 'num_regs'):
+            regs_per_thread = lib.func.num_regs
+        elif hasattr(lib, 'regs'):
+            regs_per_thread = lib.regs
+        # Try smem
+        if hasattr(lib, 'func') and hasattr(lib.func, 'shared_mem'):
+            smem_bytes = lib.func.shared_mem
+        elif hasattr(lib, 'shared'):
+            smem_bytes = lib.shared
+    except Exception:
+        pass
+
+    # --- Gap #4: Detect tensor core usage from opts ---
+    opts_strs = [str(o) for o in (p.applied_opts or [])]
+    uses_tc = any('TC' in o for o in opts_strs)
+
     record = CandidateRecord(
-        opts=[str(o) for o in (p.applied_opts or [])],
+        opts=opts_strs,
         last_opt=str(p.applied_opts[-1]) if p.applied_opts else "none",
         n_uops=len(p.uops) if p.uops else 0,
         compute_ops=int(ops_val),
@@ -101,6 +126,9 @@ def _hooked_time_program(p, lib, var_vals, rawbufs, **kwargs):
                      for s in p.local_size] if p.local_size else None),
         actual_time_s=best_t,
         compile_time_s=0.0,
+        regs_per_thread=regs_per_thread,
+        smem_bytes=smem_bytes,
+        uses_tensor_cores=uses_tc,
     )
 
     with _lock:
@@ -152,18 +180,25 @@ def _hooked_beam_search(s, rawbufs, amt, allow_test_size=True, disable_cache=Non
 
 def _estimate_iterations(rec: SearchRecord):
     """Estimate iteration count from candidate time progression.
-    Each iteration improves (or equals) the running best; if a candidate
-    is worse than a previously-seen candidate by > 3x, it's likely a new iteration."""
+    Heuristic: each beam iteration evaluates ~beam_width candidates.
+    We detect iteration boundaries by looking for jumps where a candidate
+    is significantly worse than the running best (new exploration batch),
+    and count how many times the running best improves."""
     if not rec.candidates:
         return 0
-    # Simple heuristic: count how many times we see a candidate that's > 3x
-    # worse than the current running best (new exploration batch)
+    beam_w = max(rec.beam_width, 1)
+    # Primary estimate: ceil(candidates / beam_width) since each iteration
+    # evaluates roughly beam_width candidates
+    iter_by_count = max(1, -(-len(rec.candidates) // beam_w))  # ceil div
+    # Secondary: count distinct improvements to running best
     running_best = float('inf')
-    iters = 1
+    improvements = 0
     for c in rec.candidates:
-        if c.actual_time_s < running_best:
+        if c.actual_time_s < running_best * 0.99:  # meaningful improvement
             running_best = c.actual_time_s
-    return iters  # Approximate — exact iteration count requires deeper hooks
+            improvements += 1
+    # Use the more conservative (larger) estimate
+    return max(iter_by_count, improvements)
 
 
 # ── Output ───────────────────────────────────────────────────────────────────
@@ -267,6 +302,9 @@ def get_training_pairs() -> list[dict]:
                 'actual_time_s': c.actual_time_s,
                 'opts': c.opts,
                 'device': rec.device,
+                'regs_per_thread': c.regs_per_thread,
+                'smem_bytes': c.smem_bytes,
+                'uses_tensor_cores': c.uses_tensor_cores,
             })
     return pairs
 

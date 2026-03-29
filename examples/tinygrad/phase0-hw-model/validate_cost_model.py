@@ -11,6 +11,7 @@ This script does THREE things:
      measuring prediction accuracy, ranking quality, and search speedup.
 
 Usage:
+    # Inside nix shell: cd examples/tinygrad && nix develop && cd phase0-hw-model
     DEV=NV python3 validate_cost_model.py                # full pipeline
     DEV=NV python3 validate_cost_model.py --skip-collect  # skip data collection
     DEV=NV python3 validate_cost_model.py --validate-only # skip collect + train
@@ -20,7 +21,7 @@ from pathlib import Path
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(__file__))
-TINYGRAD_ROOT = os.path.join(os.path.dirname(__file__), '..', '..', 'external', 'tinygrad')
+TINYGRAD_ROOT = os.path.join(os.path.dirname(__file__), '..', '..', '..', 'external', 'tinygrad')
 if os.path.isdir(TINYGRAD_ROOT):
     sys.path.insert(0, TINYGRAD_ROOT)
 
@@ -364,11 +365,18 @@ def analyze_kernel_predictions(name, pairs, wall_time):
 
 
 def _rank(values):
-    """Simple ranking (1-based, no tie-breaking)."""
-    order = sorted(range(len(values)), key=lambda i: values[i])
-    ranks = [0] * len(values)
-    for rank, idx in enumerate(order):
-        ranks[idx] = rank + 1
+    """Ranking with average rank for ties (1-based)."""
+    indexed = sorted(enumerate(values), key=lambda x: x[1])
+    ranks = [0.0] * len(values)
+    i = 0
+    while i < len(indexed):
+        j = i
+        while j < len(indexed) - 1 and indexed[j + 1][1] == indexed[j][1]:
+            j += 1
+        avg_rank = (i + j) / 2.0 + 1
+        for k in range(i, j + 1):
+            ranks[indexed[k][0]] = avg_rank
+        i = j + 1
     return ranks
 
 
@@ -564,6 +572,22 @@ def generate_report(cv_results, validation_results, speedup_results, training_si
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
+def _load_candidates_from_beam_logs():
+    """Load raw candidate data from beam log JSON files."""
+    import glob
+    log_files = sorted(glob.glob(str(LOG_DIR / 'beam_*.json')))
+    candidates = []
+    for lf in log_files:
+        with open(lf) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            continue
+        for c in data.get('candidates', []):
+            if c.get('actual_time_s', 0) > 0:
+                candidates.append(c)
+    return candidates
+
+
 def main():
     parser = argparse.ArgumentParser(description='Layer 4: Cost model validation')
     parser.add_argument('--skip-collect', action='store_true',
@@ -592,10 +616,10 @@ def main():
     cv_results = []
     corrector = None
     if not args.validate_only:
-        if not pairs and TRAINING_DATA.exists():
-            with open(TRAINING_DATA) as f:
-                pairs_loaded = json.load(f)
-            print(f"Using existing training data: {len(pairs_loaded)} pairs")
+        if not pairs:
+            # Load candidates directly from beam log files
+            pairs_loaded = _load_candidates_from_beam_logs()
+            print(f"Using existing beam logs: {len(pairs_loaded)} candidates")
         else:
             pairs_loaded = pairs
 

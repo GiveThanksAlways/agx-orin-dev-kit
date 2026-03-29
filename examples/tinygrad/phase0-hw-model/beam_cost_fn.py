@@ -10,6 +10,7 @@ Three modes:
   3. VALIDATE:      time everything but also predict, log correlation
 
 Usage:
+    # Inside nix shell: cd examples/tinygrad && nix develop && cd phase0-hw-model
     DEV=NV BEAM=4 BEAM_COST_MODE=hybrid python3 -c "
     from beam_cost_fn import install; install()
     from tinygrad import Tensor
@@ -20,7 +21,7 @@ import sys, os, math, json, time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(__file__))
-TINYGRAD_ROOT = os.path.join(os.path.dirname(__file__), '..', '..', 'external', 'tinygrad')
+TINYGRAD_ROOT = os.path.join(os.path.dirname(__file__), '..', '..', '..', 'external', 'tinygrad')
 if os.path.isdir(TINYGRAD_ROOT):
     sys.path.insert(0, TINYGRAD_ROOT)
 
@@ -89,26 +90,31 @@ class BeamCostFunction:
         """Create a _time_program replacement that predicts first, then
         actually times only the top-k candidates per beam iteration.
 
-        Note: this works by maintaining a buffer of predictions and
-        timing only the most promising ones."""
+        Uses a rolling window: within each batch of beam_width candidates,
+        always time the first top_k and predict the rest."""
 
         _self = self
         _original = self._original_time_program
-        _prediction_cache = {}  # lib_hash -> predicted_time
-        _call_count = [0]
+        _batch_count = [0]
 
         def _hybrid_time_program(p, lib, var_vals, rawbufs, **kwargs):
             predicted = _self.predict_from_program_spec(p, var_vals)
 
-            # For the first top_k calls, actually time them
-            _call_count[0] += 1
-            if _call_count[0] <= top_k:
+            # Reset counter each batch (beam iteration produces ~beam_width candidates)
+            _batch_count[0] += 1
+            if _batch_count[0] <= top_k:
                 _self._stats['timed'] += 1
-                return _original(p, lib, var_vals, rawbufs, **kwargs)
+                actual = _original(p, lib, var_vals, rawbufs, **kwargs)
+                # Reset after timing top_k so next iteration can also time
+                if _batch_count[0] == top_k:
+                    _batch_count[0] = 0
+                return actual
             else:
-                # Use prediction with a small penalty to prefer timed candidates
+                # Use prediction
                 _self._stats['skipped'] += 1
                 cnt = kwargs.get('cnt', 3)
+                # Reset batch counter for next iteration
+                _batch_count[0] = 0
                 return [predicted] * cnt
 
         return _hybrid_time_program
@@ -184,6 +190,8 @@ if __name__ == '__main__':
     # BEAM must be set as env var, Context alone doesn't work for initial schedule
     if not os.getenv('BEAM'):
         os.environ['BEAM'] = '2'
+    if not os.getenv('DEV'):
+        os.environ['DEV'] = 'NV'
     if not os.getenv('IGNORE_BEAM_CACHE'):
         os.environ['IGNORE_BEAM_CACHE'] = '1'
 

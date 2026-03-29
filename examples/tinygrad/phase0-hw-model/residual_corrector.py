@@ -30,7 +30,16 @@ from ecm_cost_model import ECMCostModel, OrinHWModel
 # ── Feature extraction ───────────────────────────────────────────────────────
 
 def extract_features(candidate: dict, ecm_pred: dict) -> dict:
-    """Extract features for the residual model from a candidate + ECM prediction."""
+    """Extract features for the residual model from a candidate + ECM prediction.
+
+    Gap #6: Enriched features beyond (compute_ops, memory_bytes, n_uops):
+    - Tile dimensions and counts (from opts)
+    - Occupancy (from ECM prediction)
+    - Working set / L2 ratio
+    - TC usage flag
+    - Grid dimensions
+    - Instruction overhead metric
+    """
     flops = candidate.get('compute_ops', candidate.get('flops', 0)) or 0
     mem = candidate.get('memory_bytes', candidate.get('mem_bytes', 0)) or 0
     lds = candidate.get('load_store_bytes', mem) or 0
@@ -48,15 +57,15 @@ def extract_features(candidate: dict, ecm_pred: dict) -> dict:
     # Reuse ratio: total loads vs unique bytes
     reuse = lds / max(mem, 1)
 
-    # Working set bucket (log2)
-    ws_log2 = math.log2(max(mem, 1))
+    working_set = candidate.get('working_set', ecm_pred.get('working_set_bytes', mem)) or mem
+    ws_log2 = math.log2(max(working_set, 1))
 
-    # Grid size bucket
+    # Grid size
     grid_blocks = total_threads // max(threads_per_block, 1) if threads_per_block > 0 else 1
 
     # Opts encoding: count each opt type
     opts = candidate.get('opts', [])
-    has_tc = any('TC' in str(o) for o in opts)
+    has_tc = candidate.get('uses_tensor_cores', any('TC' in str(o) for o in opts))
     has_local = any('LOCAL' in str(o) for o in opts)
     has_upcast = any('UPCAST' in str(o) for o in opts)
     has_unroll = any('UNROLL' in str(o) for o in opts)
@@ -64,9 +73,44 @@ def extract_features(candidate: dict, ecm_pred: dict) -> dict:
     has_thread = any('THREAD' in str(o) for o in opts)
     n_opts = len(opts)
 
+    op_type = candidate.get('op_type', 'unknown')
+
     # ECM prediction features
     ecm_bottleneck = ecm_pred.get('bottleneck', 'unknown')
     ecm_occupancy = ecm_pred.get('occupancy', 0.5)
+
+    # --- Gap #6: NEW enriched features ---
+    # Working set / L2 ratio (critical for cache residency prediction)
+    working_set = ecm_pred.get('working_set_bytes', working_set)
+    l2_size = 4194304  # 4MB Orin L2
+    ws_l2_ratio = working_set / max(l2_size, 1)
+
+    # Read fraction from ECM
+    read_fraction = ecm_pred.get('read_fraction', 0.7)
+
+    # Tile dimensions from opts (if parsed)
+    opts_info = ecm_pred.get('opts_info', {})
+    tile_dims = opts_info.get('tile', {})
+    n_tile_axes = len(tile_dims)
+    max_tile = max(tile_dims.values()) if tile_dims else 0
+    tile_volume = 1
+    for v in tile_dims.values():
+        tile_volume *= v
+
+    # Instruction overhead: n_uops relative to compute
+    uops_per_flop = n_uops / max(flops, 1) if flops > 0 else 0
+
+    # Effective bandwidth from ECM
+    eff_bw = ecm_pred.get('eff_bandwidth_gbps', 100.0)
+
+    # Latency penalty from ECM
+    lat_penalty = ecm_pred.get('latency_penalty', 1.0)
+
+    warp_util = min(threads_per_block, 32) / 32.0 if threads_per_block > 0 else 0.0
+
+    # Register/smem info (if available from beam_instrument)
+    regs = candidate.get('regs_per_thread', 32)
+    smem = candidate.get('smem_bytes', 0)
 
     return {
         'log_flops': math.log2(max(flops, 1)),
@@ -85,10 +129,27 @@ def extract_features(candidate: dict, ecm_pred: dict) -> dict:
         'has_unroll': float(has_unroll),
         'has_group': float(has_group),
         'has_thread': float(has_thread),
+        'is_matmul': float(op_type in ('matmul', 'matmul_tc')),
+        'is_elementwise': float(op_type == 'elementwise'),
+        'is_reduce': float(op_type == 'reduce'),
+        'is_mixed': float(op_type == 'mixed'),
         'ecm_occupancy': ecm_occupancy,
         'is_compute_bound': float(ecm_bottleneck == 'compute'),
         'is_l2_bound': float('l2' in ecm_bottleneck),
         'is_dram_bound': float('dram' in ecm_bottleneck),
+        # New enriched features (Gap #6)
+        'ws_l2_ratio': min(ws_l2_ratio, 100.0),
+        'log_ws_l2_ratio': math.log2(max(ws_l2_ratio, 0.001)),
+        'read_fraction': read_fraction,
+        'n_tile_axes': float(n_tile_axes),
+        'log_max_tile': math.log2(max(max_tile, 1)),
+        'log_tile_volume': math.log2(max(tile_volume, 1)),
+        'log_uops_per_flop': math.log2(max(uops_per_flop, 1e-10)),
+        'log_eff_bw': math.log2(max(eff_bw, 0.01)),
+        'latency_penalty': lat_penalty,
+        'warp_utilization': warp_util,
+        'log_regs': math.log2(max(regs, 1)),
+        'log_smem': math.log2(max(smem, 1)),
     }
 
 
@@ -250,9 +311,24 @@ class BucketCorrector:
             self.default_correction = math.exp(log_mean)
 
     def predict_correction(self, ai, ws_bytes):
+        """Predict correction with interpolation between adjacent buckets."""
         ai_bin = self._bin_ai(ai)
         ws_bin = self._bin_ws(ws_bytes)
-        return self.corrections.get((ai_bin, ws_bin), self.default_correction)
+        exact = self.corrections.get((ai_bin, ws_bin))
+        if exact is not None:
+            return exact
+        # Try neighboring buckets and average
+        neighbors = []
+        for da in [-1, 0, 1]:
+            for dw in [-1, 0, 1]:
+                nb = self.corrections.get((ai_bin + da, ws_bin + dw))
+                if nb is not None:
+                    neighbors.append(nb)
+        if neighbors:
+            # Geometric mean of neighbors
+            log_mean = sum(math.log(max(n, 1e-10)) for n in neighbors) / len(neighbors)
+            return math.exp(log_mean)
+        return self.default_correction
 
 
 # ── Combined corrector ───────────────────────────────────────────────────────
@@ -297,11 +373,22 @@ class ResidualCorrector:
 
             ratio = actual_us / pred_us
 
-            # Features for log-linear
-            if 'predicted_us' not in pair:
+            # Always recompute ECM metadata when we have enough raw features.
+            # The exported training data carries predicted_us for accuracy
+            # reporting, but the corrector still needs the full ECM side-channel
+            # features (occupancy, working set, bandwidth, latency penalty).
+            can_recompute = all(k in pair for k in ('compute_ops', 'memory_bytes', 'load_store_bytes'))
+            if can_recompute:
                 ecm_pred = ecm_predict_from_candidate(self.ecm, pair)
             else:
-                ecm_pred = {'bottleneck': 'unknown', 'occupancy': 0.5}
+                ecm_pred = {
+                    'bottleneck': pair.get('bottleneck', 'unknown'),
+                    'occupancy': pair.get('occupancy', 0.5),
+                    'working_set_bytes': pair.get('working_set', pair.get('memory_bytes', pair.get('mem_bytes', 0))),
+                    'read_fraction': pair.get('read_fraction', 0.7),
+                    'eff_bandwidth_gbps': pair.get('eff_bandwidth_gbps', 100.0),
+                    'latency_penalty': pair.get('latency_penalty', 1.0),
+                }
             features = extract_features(pair, ecm_pred)
 
             ll_samples.append({
@@ -311,7 +398,7 @@ class ResidualCorrector:
 
             # For bucket
             flops = pair.get('compute_ops', pair.get('flops', 0)) or 0
-            mem = pair.get('memory_bytes', pair.get('mem_bytes', 0)) or 0
+            mem = pair.get('working_set', pair.get('memory_bytes', pair.get('mem_bytes', 0))) or 0
             ai = flops / max(mem, 1)
             bucket_samples.append({
                 'ai': ai,
@@ -327,13 +414,104 @@ class ResidualCorrector:
         self.bucket.train(bucket_samples)
         self.trained = True
 
+        # Evaluate whether bucket correction helps: compute training-set error
+        # for log-linear-only vs combined, decide whether to use buckets
+        self._use_buckets = self._should_use_buckets(ll_samples, bucket_samples)
+
+        # Cross-validate: if the ENTIRE corrector hurts, disable it
+        self._correction_disabled = self._check_correction_hurts(ll_samples, bucket_samples)
+
         print(f"[ResidualCorrector] Trained on {len(ll_samples)} samples")
-        print(f"  Log-linear bias: {self.log_linear.bias:.3f}")
-        top_weights = sorted(self.log_linear.weights.items(),
-                             key=lambda x: abs(x[1]), reverse=True)[:5]
-        for name, w in top_weights:
-            print(f"    {name:20s}: {w:+.4f}")
+        if self._correction_disabled:
+            print(f"  *** CORRECTOR DISABLED — cross-val shows it hurts accuracy ***")
+        else:
+            print(f"  Log-linear bias: {self.log_linear.bias:.3f}")
+            print(f"  Bucket correction: {'enabled' if self._use_buckets else 'DISABLED (adds noise)'}")
+            top_weights = sorted(self.log_linear.weights.items(),
+                                 key=lambda x: abs(x[1]), reverse=True)[:5]
+            for name, w in top_weights:
+                print(f"    {name:20s}: {w:+.4f}")
         print(f"  Bucket corrections: {len(self.bucket.corrections)} bins")
+
+    def _should_use_buckets(self, ll_samples, bucket_samples):
+        """Return True if bucket correction reduces error, False if it adds noise."""
+        if len(ll_samples) < 20:
+            return False
+        # Compute MAPE for log-linear-only vs combined on training set
+        ll_errors = []
+        combined_errors = []
+        for i, s in enumerate(ll_samples):
+            actual_log_ratio = s['log_ratio']
+            ll_pred = self.log_linear.predict_correction(s['features'])
+            ll_err = abs(math.log(ll_pred) - actual_log_ratio)
+            ll_errors.append(ll_err)
+
+            bs = bucket_samples[i]
+            bucket_pred = self.bucket.predict_correction(bs['ai'], bs['ws_bytes'])
+            combined_pred = math.sqrt(ll_pred * bucket_pred)
+            combined_err = abs(math.log(combined_pred) - actual_log_ratio)
+            combined_errors.append(combined_err)
+
+        ll_mape = sum(ll_errors) / len(ll_errors)
+        combined_mape = sum(combined_errors) / len(combined_errors)
+        # Only use buckets if they improve by at least 5%
+        return combined_mape < ll_mape * 0.95
+
+    def _check_correction_hurts(self, ll_samples, bucket_samples):
+        """K-fold cross-val: return True if correction increases MAPE vs raw ECM."""
+        import random
+        if len(ll_samples) < 30:
+            return False
+
+        rng = random.Random(42)
+        indices = list(range(len(ll_samples)))
+        rng.shuffle(indices)
+        n_folds = 5
+        fold_size = len(indices) // n_folds
+
+        ecm_mapes = []
+        corr_mapes = []
+        for fold in range(n_folds):
+            test_idx = set(indices[fold * fold_size:(fold + 1) * fold_size])
+            if not test_idx:
+                continue
+
+            # Train a fresh corrector on the training fold
+            train_ll = [ll_samples[i] for i in range(len(ll_samples)) if i not in test_idx]
+            train_bk = [bucket_samples[i] for i in range(len(bucket_samples)) if i not in test_idx]
+            test_ll = [ll_samples[i] for i in test_idx]
+            test_bk = [bucket_samples[i] for i in test_idx]
+
+            if not train_ll or not test_ll:
+                continue
+
+            fold_ll = LogLinearCorrector()
+            fold_ll.train(train_ll)
+            fold_bk = BucketCorrector()
+            fold_bk.train(train_bk)
+
+            for i, s in enumerate(test_ll):
+                actual_ratio = math.exp(s['log_ratio'])  # actual_time / ecm_time
+                # MAPE = |predicted - actual| / actual = |ecm/actual - 1| = |1/ratio - 1|
+                ecm_mapes.append(abs(1.0 / actual_ratio - 1.0) if actual_ratio > 0 else 1.0)
+
+                ll_pred = fold_ll.predict_correction(s['features'])
+                if self._use_buckets:
+                    bk_pred = fold_bk.predict_correction(test_bk[i]['ai'], test_bk[i]['ws_bytes'])
+                    combined = math.sqrt(ll_pred * bk_pred)
+                else:
+                    combined = ll_pred
+                combined = max(0.01, min(combined, 100.0))
+                # Corrected MAPE = |corrected - actual| / actual = |combined/ratio - 1|
+                corr_mapes.append(abs(combined / actual_ratio - 1.0))
+
+        if not ecm_mapes:
+            return False
+
+        ecm_avg = sum(ecm_mapes) / len(ecm_mapes)
+        corr_avg = sum(corr_mapes) / len(corr_mapes)
+        # Disable if correction is worse or negligible improvement (<5%)
+        return corr_avg >= ecm_avg * 0.95
 
     def predict(self, candidate: dict) -> float:
         """Predict kernel time in seconds using ECM + residual correction."""
@@ -351,26 +529,31 @@ class ResidualCorrector:
             c['n_uops'] = 0
         if 'global_size' not in c:
             c['global_size'] = [1, 1, 1]
+        if 'local_size' not in c:
+            c['local_size'] = [1, 1, 1]
 
         ecm_pred = ecm_predict_from_candidate(self.ecm, c)
         ecm_time_s = ecm_pred['time_s']
 
-        if not self.trained:
+        if not self.trained or getattr(self, '_correction_disabled', False):
             return ecm_time_s
 
-        features = extract_features(candidate, ecm_pred)
+        features = extract_features(c, ecm_pred)
 
         # Log-linear correction
         ll_factor = self.log_linear.predict_correction(features)
 
-        # Bucket correction
-        flops = candidate.get('compute_ops', 0) or 0
-        mem = candidate.get('memory_bytes', 0) or 0
-        ai = flops / max(mem, 1)
-        bucket_factor = self.bucket.predict_correction(ai, mem)
+        # Bucket correction (only if it was determined to help during training)
+        if getattr(self, '_use_buckets', True):
+            flops = c.get('compute_ops', 0) or 0
+            mem = c.get('working_set', c.get('memory_bytes', 0)) or 0
+            ai = flops / max(mem, 1)
+            bucket_factor = self.bucket.predict_correction(ai, mem)
+            # Geometric mean of both corrections, capped to prevent runaway
+            combined_factor = math.sqrt(ll_factor * bucket_factor)
+        else:
+            combined_factor = ll_factor
 
-        # Geometric mean of both corrections, capped to prevent runaway
-        combined_factor = math.sqrt(ll_factor * bucket_factor)
         combined_factor = max(0.01, min(combined_factor, 100.0))
 
         # Add launch overhead floor (GPU kernel launch ~10-15µs on Orin)
@@ -383,6 +566,8 @@ class ResidualCorrector:
             'log_linear': self.log_linear.to_dict(),
             'bucket_corrections': {str(k): v for k, v in self.bucket.corrections.items()},
             'bucket_default': self.bucket.default_correction,
+            'use_buckets': getattr(self, '_use_buckets', True),
+            'correction_disabled': getattr(self, '_correction_disabled', False),
         }
         with open(path, 'w') as f:
             json.dump(data, f, indent=2)
@@ -392,8 +577,16 @@ class ResidualCorrector:
         with open(path) as f:
             data = json.load(f)
         self.log_linear = LogLinearCorrector.from_dict(data['log_linear'])
-        self.bucket.corrections = {eval(k): v for k, v in data['bucket_corrections'].items()}
+        # Parse string tuple keys safely (they're stored as "(int, int)")
+        self.bucket.corrections = {}
+        for k, v in data['bucket_corrections'].items():
+            # Parse "(a, b)" format without eval
+            stripped = k.strip('() ')
+            parts = [int(x.strip()) for x in stripped.split(',')]
+            self.bucket.corrections[tuple(parts)] = v
         self.bucket.default_correction = data['bucket_default']
+        self._use_buckets = data.get('use_buckets', True)
+        self._correction_disabled = data.get('correction_disabled', False)
         self.trained = True
 
 

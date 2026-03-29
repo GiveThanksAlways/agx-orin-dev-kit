@@ -5,13 +5,13 @@ Measures:
   1. Kernel launch overhead (CUDA API, HCQ MMIO, CUDA Graph)
   2. Unified memory coherence cost (IO_COHERENCE on/off proxy)
   3. Multi-stream GPU bandwidth interference
-  4. CPU+GPU concurrent access penalty
+  4. CPU+GPU concurrent access penalty (managed memory)
 """
-import sys, os, json, time, struct
+import sys, os, json, time, struct, threading
 sys.path.insert(0, os.path.dirname(__file__))
 from cuda_micro import (CudaDevice, compile_kernel, load_module, get_function,
                         launch_kernel, time_kernel, c_void_p, c_int, c_size_t, c_float,
-                        ctypes, _cuda, _check_cu, create_event, record_event,
+                        c_uint, ctypes, _cuda, _check_cu, create_event, record_event,
                         sync_event, event_elapsed_ms, destroy_event)
 
 # ── 1. Kernel Launch Overhead ────────────────────────────────────────────────
@@ -249,44 +249,164 @@ extern "C" __global__ void gpu_read_loop(const float4* __restrict__ data,
 }
 """
 
+def _cpu_reader_thread(host_ptr_val, n_bytes, duration_s, result_holder):
+    """CPU thread that continuously reads mapped memory to cause coherence traffic."""
+    buf = (ctypes.c_uint32 * (n_bytes // 4)).from_address(host_ptr_val)
+    count = 0
+    acc = 0
+    n_elems = n_bytes // 4
+    step = max(1, n_elems // 4096)  # stride to spread across cache lines
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < duration_s:
+        for i in range(0, min(n_elems, step * 1024), step):
+            acc += buf[i]
+            count += 1
+    elapsed = time.perf_counter() - t0
+    result_holder['reads'] = count
+    result_holder['elapsed_s'] = elapsed
+    result_holder['dummy'] = acc  # prevent optimization
+
+
 def bench_cpu_gpu_contention(dev):
-    """Measure GPU bandwidth when CPU is concurrently accessing memory.
-    This is critical for Orin's unified memory: CPU snoops can invalidate GPU L2."""
-    print("\n=== CPU+GPU Concurrent Memory Access ===")
-    # Note: True concurrent CPU/GPU access requires mapped memory (cuMemAllocManaged
-    # or cuMemHostAlloc with CU_MEMHOSTALLOC_DEVICEMAP). This is a simplified version
-    # using separate GPU allocations — full version needs managed memory.
+    """Measure GPU bandwidth degradation under CPU concurrent access.
+    Uses cuMemHostAlloc with DEVICEMAP for zero-copy access (safe for concurrent
+    CPU+GPU on Jetson Orin, which has concurrentManagedAccess=0).
+    This models the IO_COHERENCE penalty on Orin's unified memory."""
+    print("\n=== CPU+GPU Concurrent Memory Access (Zero-Copy Mapped) ===")
     ptx = compile_kernel(CPU_GPU_KERNEL, "gpu_read_loop")
     mod = load_module(dev, ptx)
     fn = get_function(mod, "gpu_read_loop")
 
-    buf_bytes = 32 * 1024 * 1024
-    n4 = buf_bytes // 16
-    data = dev.malloc(buf_bytes)
-    sink = dev.malloc(16)
-    dev.memset(data, 0, buf_bytes)
-
     grid = (128, 1, 1)
     block = (256, 1, 1)
-    iters = 10
+    gpu_iters = 10
+    results = {}
 
-    # GPU only baseline
-    t = time_kernel(dev, fn, grid, block,
-                   [c_void_p(data.value), c_void_p(sink.value), c_int(n4), c_int(iters)],
-                   warmup=5, iters=15)
-    gpu_only_gbps = buf_bytes * iters / t / 1e9
-    print(f"  GPU only:     {gpu_only_gbps:.1f} GB/s")
+    # Sweep over buffer sizes: L2-resident, L2-spilling, DRAM-resident
+    buf_sizes = [
+        (1 * 1024 * 1024, "1MB_L2"),
+        (8 * 1024 * 1024, "8MB_spill"),
+        (32 * 1024 * 1024, "32MB_DRAM"),
+        (64 * 1024 * 1024, "64MB_DRAM"),
+    ]
 
-    # Note: For full CPU+GPU contention measurement, we'd need to:
-    # 1. Allocate managed memory (cuMemAllocManaged)
-    # 2. Start CPU reads in a separate thread
-    # 3. Simultaneously launch GPU kernel
-    # This is implemented when we have the full benchmark harness.
-    print("  CPU+GPU:      (requires managed memory — see full harness)")
+    for buf_bytes, label in buf_sizes:
+        n4 = buf_bytes // 16
 
-    dev.free(data)
-    dev.free(sink)
-    return {'gpu_only_gbps': round(gpu_only_gbps, 2)}
+        # ── GPU-only baseline with device memory ──
+        data_dev = dev.malloc(buf_bytes)
+        sink_dev = dev.malloc(16)
+        dev.memset(data_dev, 0, buf_bytes)
+        t = time_kernel(dev, fn, grid, block,
+                       [c_void_p(data_dev.value), c_void_p(sink_dev.value),
+                        c_int(n4), c_int(gpu_iters)],
+                       warmup=5, iters=15)
+        gpu_only_gbps = buf_bytes * gpu_iters / t / 1e9
+        dev.free(data_dev)
+        dev.free(sink_dev)
+
+        # ── GPU-only on host-mapped (zero-copy) memory ──
+        try:
+            host_ptr, dev_ptr = dev.malloc_host_mapped(buf_bytes)
+        except RuntimeError as e:
+            print(f"  [{label}] cuMemHostAlloc failed: {e}")
+            results[label] = {'gpu_only_gbps': round(gpu_only_gbps, 2), 'error': str(e)}
+            continue
+
+        sink_mapped = dev.malloc(16)
+        # Zero the mapped allocation via CPU
+        ctypes.memset(host_ptr, 0, buf_bytes)
+        dev.sync()
+
+        # Warmup
+        for _ in range(5):
+            launch_kernel(dev, fn, grid, block,
+                         [c_void_p(dev_ptr.value), c_void_p(sink_mapped.value),
+                          c_int(n4), c_int(gpu_iters)])
+        dev.sync()
+
+        # Time GPU-only on mapped memory
+        times_mapped = []
+        for _ in range(15):
+            start_ev = create_event(dev)
+            end_ev = create_event(dev)
+            record_event(dev, start_ev)
+            launch_kernel(dev, fn, grid, block,
+                         [c_void_p(dev_ptr.value), c_void_p(sink_mapped.value),
+                          c_int(n4), c_int(gpu_iters)])
+            record_event(dev, end_ev)
+            sync_event(end_ev)
+            times_mapped.append(event_elapsed_ms(start_ev, end_ev) / 1000.0)
+            destroy_event(start_ev)
+            destroy_event(end_ev)
+        times_mapped.sort()
+        t_mapped = times_mapped[len(times_mapped) // 2]
+        mapped_only_gbps = buf_bytes * gpu_iters / t_mapped / 1e9
+
+        # ── GPU + CPU concurrent access on mapped memory ──
+        # Warmup concurrent access pattern
+        for _ in range(3):
+            cpu_thread = threading.Thread(target=_cpu_reader_thread,
+                                         args=(host_ptr.value, buf_bytes, 0.05, {}))
+            cpu_thread.start()
+            launch_kernel(dev, fn, grid, block,
+                         [c_void_p(dev_ptr.value), c_void_p(sink_mapped.value),
+                          c_int(n4), c_int(gpu_iters)])
+            dev.sync()
+            cpu_thread.join()
+
+        # Timed concurrent runs
+        contention_times = []
+        for _ in range(10):
+            cpu_result_run = {}
+            cpu_thread = threading.Thread(target=_cpu_reader_thread,
+                                         args=(host_ptr.value, buf_bytes, 0.5, cpu_result_run))
+            cpu_thread.start()
+
+            # Give CPU thread a moment to start generating traffic
+            time.sleep(0.01)
+
+            start_ev = create_event(dev)
+            end_ev = create_event(dev)
+            record_event(dev, start_ev)
+            launch_kernel(dev, fn, grid, block,
+                         [c_void_p(dev_ptr.value), c_void_p(sink_mapped.value),
+                          c_int(n4), c_int(gpu_iters)])
+            record_event(dev, end_ev)
+            sync_event(end_ev)
+            contention_times.append(event_elapsed_ms(start_ev, end_ev) / 1000.0)
+            destroy_event(start_ev)
+            destroy_event(end_ev)
+
+            cpu_thread.join()
+
+        contention_times.sort()
+        t_contention = contention_times[len(contention_times) // 2]
+        contention_gbps = buf_bytes * gpu_iters / t_contention / 1e9
+
+        # Compute coherence penalty
+        coherence_penalty = mapped_only_gbps / max(contention_gbps, 0.01) if contention_gbps > 0 else float('inf')
+        mapped_vs_device = mapped_only_gbps / max(gpu_only_gbps, 0.01) if gpu_only_gbps > 0 else 0
+
+        print(f"  [{label}]")
+        print(f"    Device-mem GPU-only: {gpu_only_gbps:.1f} GB/s")
+        print(f"    Mapped GPU-only:     {mapped_only_gbps:.1f} GB/s (ratio: {mapped_vs_device:.3f})")
+        print(f"    Mapped GPU+CPU:      {contention_gbps:.1f} GB/s")
+        print(f"    -> Coherence penalty: {coherence_penalty:.3f}x slowdown under CPU load")
+
+        results[label] = {
+            'buf_bytes': buf_bytes,
+            'gpu_only_device_gbps': round(gpu_only_gbps, 2),
+            'gpu_only_mapped_gbps': round(mapped_only_gbps, 2),
+            'gpu_with_cpu_gbps': round(contention_gbps, 2),
+            'mapped_vs_device_ratio': round(mapped_vs_device, 4),
+            'coherence_penalty': round(coherence_penalty, 4),
+        }
+
+        dev.free_host(host_ptr)
+        dev.free(sink_mapped)
+
+    return results
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────

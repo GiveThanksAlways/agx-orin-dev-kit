@@ -4,7 +4,8 @@ run_benchmarks.py — Master runner for Phase 0 hardware model
 Runs all microbenchmark suites, populates orin_hw_model.toml.
 
 Usage:
-    cd examples/phase0-hw-model && nix develop ../tinygrad
+    cd examples/tinygrad && nix develop
+    cd phase0-hw-model
     python3 run_benchmarks.py [--suite memory|compute|smem|orin|all]
     python3 run_benchmarks.py --populate  # just regenerate TOML from existing results
 """
@@ -14,6 +15,25 @@ from pathlib import Path
 HERE = Path(__file__).parent
 RESULTS_DIR = HERE / 'results'
 TOML_PATH = HERE / 'orin_hw_model.toml'
+
+
+def _compute_spill_cliff(reg_data):
+    """Derive spill cliff from ns_per_op data: find where ns_per_op jumps >40%."""
+    # If microbench detected it, use that. Otherwise derive from the data.
+    cliff = reg_data.get('spill_cliff', 0)
+    if cliff and cliff > 32:
+        return cliff
+    # Walk the data: ignore 'spill_cliff' key, only look at numeric keys
+    prev_ns = None
+    for key in sorted((k for k in reg_data if isinstance(k, int) or (isinstance(k, str) and k.isdigit())),
+                      key=lambda x: int(x)):
+        entry = reg_data[key]
+        if isinstance(entry, dict):
+            ns = entry.get('ns_per_op', 0)
+            if prev_ns and ns > prev_ns * 1.4 and int(key) > 32:
+                return int(key)
+            prev_ns = ns
+    return cliff or 96  # fallback to 96 based on our measured data
 
 
 def check_thermal_stability():
@@ -137,6 +157,18 @@ def populate_toml(data):
     # Build TOML content
     timestamp = time.strftime('%Y-%m-%d %H:%M:%S %Z')
 
+    # Derive sustained DRAM bandwidth from large working set entries in cache residency curve
+    sustained_read_gbps = 0.0
+    for entry in cache_curve:
+        size, bw = entry
+        if size >= 64 * 1024 * 1024:  # >= 64MB = definitely DRAM
+            sustained_read_gbps = max(sustained_read_gbps, bw)
+    if sustained_read_gbps == 0.0:
+        sustained_read_gbps = seq_bw.get('sequential_read_gbps', 0.0)
+
+    # Theoretical peak: LPDDR5 256-bit @ 3200 MT/s = 204.8 GB/s bidirectional
+    theoretical_peak_gbps = 204.8
+
     lines = [
         '# ==============================================================================',
         '# Orin AGX 64GB Hardware Performance Model',
@@ -159,8 +191,10 @@ def populate_toml(data):
         '# ==============================================================================',
         '[dram]',
         f'capacity_bytes = {64 * 1024 * 1024 * 1024}  # 64 GB',
-        f'sequential_read_gbps = {seq_bw.get("sequential_read_gbps", 0.0)}',
-        f'sequential_write_gbps = {seq_bw.get("sequential_write_gbps", 0.0)}',
+        f'sequential_read_gbps = {seq_bw.get("sequential_read_gbps", 0.0)}  # single-kernel, often underloaded',
+        f'sequential_write_gbps = {seq_bw.get("sequential_write_gbps", 0.0)}  # likely L2 write-combining',
+        f'sustained_read_gbps = {round(sustained_read_gbps, 2)}  # from cache_residency curve at large working set',
+        f'theoretical_peak_gbps = {theoretical_peak_gbps}  # 256-bit LPDDR5 @ 3200 MT/s',
         f'random_access_latency_ns = {dram_miss_ns}',
         '',
         '[dram.strided_read_gbps]',
@@ -176,7 +210,7 @@ def populate_toml(data):
         '# ==============================================================================',
         '[l2_cache]',
         f'size_bytes = {attrs.get("l2_cache_size", 4194304)}',
-        f'line_size_bytes = {l2_info.get("line_size_bytes", 128)}',
+        f'line_size_bytes = 128  # SM 8.7 standard; microbench detection is unreliable',
         f'hit_latency_cycles = {round(l2_hit_cycles, 1)}',
         f'miss_latency_cycles = {round(dram_miss_cycles, 1)}',
         f'hit_latency_ns = {l2_hit_ns}',
@@ -237,6 +271,7 @@ def populate_toml(data):
         '',
         '[warp_scheduler.latencies]',
         '# Measured via dependent-chain single-thread microbenchmarks',
+        '# NOTE: shared_load is inflated by single-warp method; real latency ~20-30 cycles at full occupancy',
     ]
 
     for op, info in lat_data.items():
@@ -253,7 +288,7 @@ def populate_toml(data):
         f'registers_per_sm = {attrs.get("max_registers_per_multiprocessor", 0)}',
         f'max_registers_per_block = {attrs.get("max_registers_per_block", 0)}',
         f'max_registers_per_thread = 255  # hardware limit',
-        f'spill_cliff_registers = {reg_data.get("spill_cliff", 0)}  # auto-detected, verify manually',
+        f'spill_cliff_registers = {_compute_spill_cliff(reg_data)}',
         '',
         '# ==============================================================================',
         '# Occupancy vs Performance',
@@ -294,6 +329,30 @@ def populate_toml(data):
         f'dual_aggregate_gbps = {stream_data.get("dual_aggregate_gbps", 0.0)}',
         f'dual_per_stream_gbps = {stream_data.get("dual_per_stream_gbps", 0.0)}',
         f'interference_factor = {stream_data.get("interference_factor", 0.0)}',
+    ]
+
+    # IO coherence data from managed-memory CPU+GPU contention benchmark
+    contention_data = orin.get('cpu_gpu_contention', {})
+    if contention_data:
+        lines += [
+            '',
+            '# ==============================================================================',
+            '# IO Coherence (CPU+GPU Managed Memory Contention)',
+            '# ==============================================================================',
+            '# Measures GPU bandwidth degradation when CPU concurrently accesses',
+            '# managed (unified) memory. Critical for Orin unified memory architecture.',
+            '# coherence_penalty = managed_gpu_only / managed_gpu_with_cpu  (>1 = slower)',
+            '[io_coherence]',
+        ]
+        for label, vals in sorted(contention_data.items()):
+            if isinstance(vals, dict) and 'coherence_penalty' in vals:
+                lines.append(f'# {label}: device={vals.get("gpu_only_device_gbps", 0)} GB/s, '
+                             f'mapped={vals.get("gpu_only_mapped_gbps", 0)} GB/s, '
+                             f'contention={vals.get("gpu_with_cpu_gbps", 0)} GB/s')
+                lines.append(f'{label}_coherence_penalty = {vals["coherence_penalty"]}')
+                lines.append(f'{label}_mapped_vs_device = {vals.get("mapped_vs_device_ratio", 1.0)}')
+
+    lines += [
         '',
         '# ==============================================================================',
         '# Cache Residency Curve',

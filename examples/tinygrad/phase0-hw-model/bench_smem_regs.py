@@ -151,7 +151,7 @@ def bench_register_spill(dev):
     grid = (128, 1, 1)  # many blocks to stress register file
 
     results = {}
-    prev_time = None
+    prev_ns_per_op = None
     spill_cliff = 0
 
     for n_regs in [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 255]:
@@ -168,14 +168,15 @@ def bench_register_spill(dev):
             ops_per_thread = iters * n_regs
             total_ops = ops_per_thread * block[0] * grid[0]
             ns_per_op = t * 1e9 / total_ops
-            print(f"  {n_regs:>3d} regs: {t*1e6:.0f} us total, {ns_per_op:.3f} ns/op")
+            print(f"  {n_regs:>3d} regs: {t*1e6:.0f} us total, {ns_per_op:.4f} ns/op")
             results[n_regs] = {'time_us': round(t*1e6, 1), 'ns_per_op': round(ns_per_op, 4)}
 
-            if prev_time is not None and t > prev_time * 1.5 and spill_cliff == 0:
+            # Detect spill cliff via ns_per_op jump (not raw time, which scales with reg count)
+            if prev_ns_per_op is not None and ns_per_op > prev_ns_per_op * 1.4 and spill_cliff == 0:
                 spill_cliff = n_regs
                 print(f"  → Spill cliff detected at ~{n_regs} registers/thread")
 
-            prev_time = t
+            prev_ns_per_op = ns_per_op
         except RuntimeError as e:
             print(f"  {n_regs:>3d} regs: FAILED ({e})")
             break

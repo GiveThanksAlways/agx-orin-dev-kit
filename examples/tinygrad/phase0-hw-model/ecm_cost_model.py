@@ -39,8 +39,8 @@ class OrinHWModel:
         self.gpu_clock_ghz = hw['thermal']['gpu_clock_mhz'] / 1000.0
 
         # DRAM
-        self.dram_read_gbps = hw['dram']['sequential_read_gbps']
-        self.dram_write_gbps = hw['dram']['sequential_write_gbps']
+        self.dram_read_gbps = hw['dram'].get('sustained_read_gbps', hw['dram']['sequential_read_gbps'])
+        self.dram_write_gbps = hw['dram'].get('sustained_read_gbps', hw['dram']['sequential_write_gbps'])
         self.dram_latency_ns = hw['dram']['random_access_latency_ns']
         self.dram_latency_cycles = self.dram_latency_ns * self.gpu_clock_ghz
 
@@ -94,6 +94,17 @@ class OrinHWModel:
         cr = hw.get('cache_residency', {})
         self.cache_curve = cr.get('curve', [])
 
+        # Gap #8: Strided bandwidth data
+        dram_strided = hw.get('dram', {}).get('strided_read_gbps', {})
+        self.strided_bandwidth_gbps = {}
+        for key, val in dram_strided.items():
+            # Keys like "stride_4B" → parse byte stride
+            try:
+                stride_bytes = int(key.replace('stride_', '').replace('B', ''))
+                self.strided_bandwidth_gbps[stride_bytes] = val
+            except (ValueError, AttributeError):
+                pass
+
         # MLP
         mlp = hw.get('mlp', {})
         self.mlp_values = {}
@@ -116,26 +127,55 @@ class ECMCostModel:
     def __init__(self, hw: OrinHWModel = None):
         self.hw = hw or OrinHWModel()
 
-    def effective_bandwidth_gbps(self, working_set_bytes):
-        """Interpolate bandwidth from the cache residency curve."""
+    def effective_bandwidth_gbps(self, working_set_bytes, access_stride_bytes=0):
+        """Interpolate bandwidth from the cache residency curve.
+
+        Gap #8: If access_stride_bytes > 0, apply a strided access penalty
+        based on measured strided bandwidth data from orin_hw_model.toml.
+        """
         curve = self.hw.cache_curve
         if not curve:
             if working_set_bytes <= self.hw.l2_size_bytes:
                 return self.hw.l2_bw_gbps
             return self.hw.dram_read_gbps
 
-        # Linear interpolation
+        # Linear interpolation on sequential curve
+        bw = None
         for i in range(len(curve) - 1):
             ws0, bw0 = curve[i]
             ws1, bw1 = curve[i + 1]
             if ws0 <= working_set_bytes <= ws1:
                 frac = (working_set_bytes - ws0) / max(ws1 - ws0, 1)
-                return bw0 + frac * (bw1 - bw0)
+                bw = bw0 + frac * (bw1 - bw0)
+                break
 
-        # Beyond curve bounds
-        if working_set_bytes < curve[0][0]:
-            return curve[0][1]
-        return curve[-1][1]
+        if bw is None:
+            # Beyond curve bounds
+            if working_set_bytes < curve[0][0]:
+                bw = curve[0][1]
+            else:
+                bw = curve[-1][1]
+
+        # Gap #8: Apply strided access penalty
+        if access_stride_bytes > 0:
+            strided_bw = self.hw.strided_bandwidth_gbps
+            if strided_bw:
+                # Find closest stride measurement
+                stride_key = None
+                min_diff = float('inf')
+                for sb, sbw in strided_bw.items():
+                    diff = abs(sb - access_stride_bytes)
+                    if diff < min_diff:
+                        min_diff = diff
+                        stride_key = sb
+                if stride_key is not None:
+                    # Ratio of strided to sequential BW as penalty factor
+                    seq_bw = self.hw.dram_read_gbps
+                    if seq_bw > 0:
+                        stride_penalty = strided_bw[stride_key] / seq_bw
+                        bw *= stride_penalty
+
+        return bw
 
     def occupancy(self, threads_per_block, regs_per_thread, smem_per_block):
         """Compute SM occupancy as fraction of max warps."""
@@ -216,6 +256,9 @@ class ECMCostModel:
         hw = self.hw
 
         if working_set_bytes is None:
+            # Unique bytes is a better working set estimate than total traffic,
+            # because reused data stays in cache. Use memory_bytes (unique) if
+            # passed via bytes_read+bytes_written being the total traffic.
             working_set_bytes = bytes_read + bytes_written
 
         if grid_blocks is None:
@@ -267,6 +310,14 @@ class ECMCostModel:
             l2_cycles = l2_bytes / (hw.l2_bw_gbps * 1e9) * hw.gpu_clock_ghz * 1e9
             dram_cycles = dram_bytes / (hw.dram_read_gbps * 1e9) * hw.gpu_clock_ghz * 1e9
 
+        # ── Shared memory cycles (if kernel uses smem) ────────────────
+        smem_cycles = 0.0
+        if smem_per_block > 0 and hw.smem_bw_gbps > 0:
+            # Estimate smem traffic: each block reads/writes its smem allocation
+            # at least once per kernel execution. This is approximate.
+            smem_total_bytes = smem_per_block * grid_blocks
+            smem_cycles = smem_total_bytes / (hw.smem_bw_gbps * 1e9) * hw.gpu_clock_ghz * 1e9
+
         # ── Occupancy & latency hiding ────────────────────────────────
         occ = self.occupancy(threads_per_block, regs_per_thread, smem_per_block)
         active_warps_per_sm = occ * hw.max_warps_per_sm
@@ -279,9 +330,8 @@ class ECMCostModel:
 
         lat_penalty = self.latency_bound_penalty(active_warps_per_sm, mem_lat_cycles)
 
-        # ── ECM: max of pipeline stages ───────────────────────────────
-        # Each stage represents a pipeline resource that cannot be overlapped
-        ecm_cycles = max(compute_cycles, l2_cycles, dram_cycles)
+        # ── ECM: max of pipeline stages ────────────────────────────
+        ecm_cycles = max(compute_cycles, l2_cycles, dram_cycles, smem_cycles)
 
         # Apply latency penalty ONLY to the memory-bound fraction.
         # For compute-bound kernels, compute hides memory latency.
@@ -296,7 +346,16 @@ class ECMCostModel:
 
         # Add launch overhead
         launch_cycles = hw.launch_overhead_us * 1e-6 * hw.gpu_clock_ghz * 1e9
-        total_cycles = ecm_cycles + launch_cycles
+
+        # Per-block scheduling overhead: each thread block incurs a small cost
+        # for dispatch, instruction cache warming, and register file allocation.
+        # This is the primary ranking signal when flops and bytes are constant
+        # across candidates but block sizes differ. Calibrated from beam data
+        # where grid_blocks universally correlates with actual time (rho=0.60).
+        BLOCK_OVERHEAD_NS = 30  # calibrated from beam data sweep (optimal MAPE + rho)
+        block_overhead_cycles = grid_blocks * BLOCK_OVERHEAD_NS * 1e-9 * hw.gpu_clock_ghz * 1e9
+
+        total_cycles = ecm_cycles + launch_cycles + block_overhead_cycles
 
         total_time_s = total_cycles / (hw.gpu_clock_ghz * 1e9)
 
@@ -305,6 +364,7 @@ class ECMCostModel:
             'compute': compute_cycles,
             'l2_bw': l2_cycles,
             'dram_bw': dram_cycles,
+            'smem_bw': smem_cycles,
         }
         bottleneck = max(raw_stages, key=raw_stages.get)
         if lat_penalty > 1.1:
@@ -318,6 +378,7 @@ class ECMCostModel:
             'compute_cycles': compute_cycles,
             'l2_cycles': l2_cycles,
             'dram_cycles': dram_cycles,
+            'smem_cycles': smem_cycles,
             'occupancy': occ,
             'latency_penalty': effective_penalty,
             'eff_bandwidth_gbps': eff_bw_gbps,
@@ -444,17 +505,26 @@ def cost_elementwise(N, dtype='fp16', op_per_elem=1, hw=None, model=None):
     """
     if model is None:
         model = ECMCostModel(hw)
+    if hw is None:
+        hw = model.hw
 
     elem_bytes = 2 if dtype == 'fp16' else 4
     bytes_read = N * elem_bytes
     bytes_written = N * elem_bytes
     flops = N * op_per_elem
 
+    # Typical elementwise: 256 threads/block, 4 elements per thread
+    threads_per_block = 256
+    elems_per_block = threads_per_block * 4
+    grid_blocks = math.ceil(N / elems_per_block)
+
     return model.predict_kernel(
         flops=flops,
         bytes_read=bytes_read,
         bytes_written=bytes_written,
         working_set_bytes=bytes_read + bytes_written,
+        grid_blocks=grid_blocks,
+        threads_per_block=threads_per_block,
         dtype=dtype,
         use_tensor_cores=False,
     )
@@ -473,6 +543,8 @@ def cost_reduce(N, reduce_dim, dtype='fp16', hw=None, model=None):
     """
     if model is None:
         model = ECMCostModel(hw)
+    if hw is None:
+        hw = model.hw
 
     elem_bytes = 2 if dtype == 'fp16' else 4
     output_elems = N // reduce_dim
@@ -480,11 +552,17 @@ def cost_reduce(N, reduce_dim, dtype='fp16', hw=None, model=None):
     bytes_written = output_elems * elem_bytes
     flops = N  # one op per element in reduction
 
+    # One block per output element (each block reduces reduce_dim elements)
+    threads_per_block = min(256, reduce_dim)
+    grid_blocks = max(1, output_elems)
+
     return model.predict_kernel(
         flops=flops,
         bytes_read=bytes_read,
         bytes_written=bytes_written,
         working_set_bytes=bytes_read + bytes_written,
+        grid_blocks=grid_blocks,
+        threads_per_block=threads_per_block,
         dtype=dtype,
         use_tensor_cores=False,
     )
