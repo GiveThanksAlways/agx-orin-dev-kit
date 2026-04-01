@@ -163,6 +163,12 @@ class AbstractCostModel:
             elif n_uops >= 1000:
                 total_iv = total_iv.scale(1.0, 3.0)
 
+        # Small-grid, few-threads schedules: additional hi-bound widening.
+        # These have extreme SM underutilization and stalling that the
+        # latency penalty alone doesn't fully capture.
+        if grid_blocks <= 2 and threads_per_block <= hw.warp_size:
+            total_iv = total_iv.scale(1.0, 1.6)
+
         return total_iv.to_seconds(hw.gpu_clock_ghz)
 
     def _compute_interval(self, flops: int, use_tc: bool,
@@ -253,6 +259,12 @@ class AbstractCostModel:
         Upper bound: data at DRAM with warp inefficiency penalty.
 
         Uses candidate-specific block size to narrow the warp efficiency range.
+
+        Key insight for reductions and other data-reuse patterns:
+        lds_bytes counts every logical load/store instruction. For reductions,
+        the same data is loaded many times for accumulation but served from
+        cache. The actual memory traffic is bounded by mem_bytes (unique
+        footprint) in the best case, not lds_bytes.
         """
         hw = self.hw
         if lds_bytes <= 0:
@@ -265,13 +277,18 @@ class AbstractCostModel:
         working_set = int(mem_bytes * wave_fraction)
         working_set = max(min(working_set, mem_bytes), max(mem_bytes // 8, 4096))
 
+        # Lower bound: use mem_bytes (unique footprint) as the minimum
+        # actual traffic. When lds >> mem, repeated loads hit cache.
+        # When lds <= mem, use lds (all loads are unique).
+        lo_traffic = min(lds_bytes, mem_bytes) if mem_bytes > 0 else lds_bytes
+
         # Lower bound: working set fits in L2 → L2 bandwidth
         # Or if too large, DRAM at sustained sequential bandwidth
         if working_set <= hw.l2_size_bytes:
             best_bw = hw.l2_bw_gbps
         else:
             best_bw = max(hw.dram_read_gbps, 1.0)
-        lo_time_s = lds_bytes / (best_bw * 1e9)
+        lo_time_s = lo_traffic / (best_bw * 1e9)
         lo_cycles = lo_time_s * hw.gpu_clock_ghz * 1e9
 
         # Upper bound: DRAM with warp waste penalty

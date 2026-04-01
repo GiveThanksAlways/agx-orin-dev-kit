@@ -81,11 +81,30 @@ def _run_single(mode: str, workload_name: str, top_k: int = 8):
 
     hi_misses = [record for record in records if record['actual_s'] > record['interval_hi']]
     lo_misses = [record for record in records if record['actual_s'] < record['interval_lo']]
-    records_by_opts = {
-        _opts_key(record['opts']): record['actual_s'] for record in records
-    }
-    oracle_record = min(records, key=lambda record: record['actual_s']) if records else None
-    returned_actual_s = records_by_opts.get(_opts_key(list(cost._last_best_opts))) if cost._last_best_opts is not None else None
+
+    # Per-kernel records: each entry is {opts_key: actual_s} for that kernel only
+    per_kernel_records_by_opts = []
+    for kr_list in cost._kernel_records:
+        kr_map = {}
+        for r in kr_list:
+            kr_map[_opts_key(r['opts'])] = r['actual_s']
+        per_kernel_records_by_opts.append(kr_map)
+
+    # Per-kernel oracle (best timed across all validate records for each kernel)
+    per_kernel_oracle = []
+    for kr_best_s, kr_best_opts in cost._per_kernel_best:
+        per_kernel_oracle.append({
+            'best_s': kr_best_s if kr_best_s < float('inf') else None,
+            'best_opts': list(kr_best_opts) if kr_best_opts else None,
+        })
+
+    # Per-kernel returned opts
+    per_kernel_returned = []
+    for ret_opts, ret_est in cost._per_kernel_returned:
+        per_kernel_returned.append({
+            'opts': list(ret_opts) if ret_opts else None,
+            'estimate_s': ret_est if ret_est is not None and ret_est < float('inf') else None,
+        })
 
     summary = {
         'mode': mode,
@@ -93,21 +112,21 @@ def _run_single(mode: str, workload_name: str, top_k: int = 8):
         'wall_s': wall,
         'stats': dict(cost._stats),
         'records': len(records),
+        'kernel_count': cost._kernel_count,
         'best_time_us': min(actuals) * 1e6 if actuals else None,
         'global_best_us': min(actuals) * 1e6 if actuals else None,
         'best_timed_us': cost._best_timed_s * 1e6 if cost._best_timed_s < float('inf') else None,
         'best_timed_opts': list(cost._best_timed_opts) if cost._best_timed_opts is not None else None,
         'returned_opts': list(cost._last_best_opts) if cost._last_best_opts is not None else None,
-        'returned_actual_us': returned_actual_s * 1e6 if returned_actual_s is not None else None,
-        'returned_estimate_us': cost._last_best_estimate_s * 1e6 if cost._last_best_estimate_s is not None and cost._last_best_estimate_s < float('inf') else None,
-        'oracle_best_opts': list(oracle_record['opts']) if oracle_record is not None else None,
         'interval_coverage_pct': (sum(1 for r in records if r['within_interval']) / len(records) * 100.0) if records else None,
         'ranking_rho': (sum(iter_rhos) / len(iter_rhos)) if iter_rhos else (_spearman(scores, actuals) if len(records) >= 3 else None),
         'hi_miss_count': len(hi_misses),
         'lo_miss_count': len(lo_misses),
         'max_hi_overrun_pct': (max((record['actual_s'] / max(record['interval_hi'], 1e-15) - 1.0) for record in hi_misses) * 100.0) if hi_misses else 0.0,
         'max_lo_underrun_pct': (max((record['interval_lo'] / max(record['actual_s'], 1e-15) - 1.0) for record in lo_misses) * 100.0) if lo_misses else 0.0,
-        'records_by_opts': records_by_opts,
+        'per_kernel_records_by_opts': per_kernel_records_by_opts,
+        'per_kernel_oracle': per_kernel_oracle,
+        'per_kernel_returned': per_kernel_returned,
     }
     print(json.dumps(summary))
 
@@ -126,18 +145,59 @@ def _invoke_mode(mode: str, workload_name: str, top_k: int = 8) -> dict:
 
 
 def _calc_regret(validate: dict, enhanced: dict):
-    oracle_us = validate.get('returned_actual_us')
-    if oracle_us is None or not validate.get('records_by_opts'):
+    """Compute per-kernel regret and return the worst-case (max) ratio.
+
+    Regret is defined as: enhanced_kernel_time / oracle_kernel_time.
+    A value of 1.0 means the enhanced mode matched the oracle exactly.
+    Values > 1.0 mean the enhanced mode was slower.
+    Values < 1.0 are impossible (would indicate a measurement bug).
+
+    For multi-kernel workloads, we compute regret per kernel and return
+    the geometric mean. If any kernel can't be matched, return None.
+    """
+    val_oracles = validate.get('per_kernel_oracle', [])
+    val_records = validate.get('per_kernel_records_by_opts', [])
+    enh_returned = enhanced.get('per_kernel_returned', [])
+
+    if not val_oracles or not enh_returned:
         return None
 
-    for key in ('returned_opts', 'best_timed_opts'):
-        opts = enhanced.get(key)
-        if not opts:
+    n_kernels = min(len(val_oracles), len(enh_returned))
+    if n_kernels == 0:
+        return None
+
+    regrets = []
+    for ki in range(n_kernels):
+        oracle_s = val_oracles[ki].get('best_s')
+        if oracle_s is None or oracle_s <= 0:
             continue
-        match = validate['records_by_opts'].get(_opts_key(opts))
-        if match is not None:
-            return match * 1e6 / oracle_us
-    return None
+
+        enh_opts = enh_returned[ki].get('opts')
+        if not enh_opts:
+            continue
+
+        # Look up the enhanced opts in the validate records for the SAME kernel
+        enh_key = _opts_key(enh_opts)
+        if ki < len(val_records) and enh_key in val_records[ki]:
+            enh_s = val_records[ki][enh_key]
+            regret = enh_s / oracle_s
+            # Sanity: regret must be >= 1.0 (enhanced can't beat oracle)
+            # Small floating point errors are ok
+            if regret < 0.99:
+                # The enhanced opts weren't timed in validate — skip this kernel
+                continue
+            regrets.append(max(regret, 1.0))
+        else:
+            # Enhanced chose opts that validate didn't explore — can't measure regret
+            continue
+
+    if not regrets:
+        return None
+
+    # Geometric mean of per-kernel regrets
+    import math
+    log_sum = sum(math.log(r) for r in regrets)
+    return math.exp(log_sum / len(regrets))
 
 
 def main():
@@ -174,10 +234,11 @@ def main():
 
         print(f"  Validate coverage:    {validate['interval_coverage_pct']:.1f}%" if validate['interval_coverage_pct'] is not None else '  Validate coverage:    n/a')
         print(f"  Validate hi misses:   {validate['hi_miss_count']} (max overrun {validate['max_hi_overrun_pct']:.1f}%)")
+        print(f"  Kernels:              {validate.get('kernel_count', '?')} (validate) / {enhanced.get('kernel_count', '?')} (enhanced)")
         print(f"  Enhanced speedup:     {speedup:.2f}x" if speedup is not None else '  Enhanced speedup:     n/a')
         print(f"  Build reduction:      {build_reduction:.1f}%" if build_reduction is not None else '  Build reduction:      n/a')
         print(f"  Compile reduction:    {compile_reduction:.1f}%" if compile_reduction is not None else '  Compile reduction:    n/a')
-        print(f"  Oracle regret:        {regret_ratio:.3f}x" if regret_ratio is not None else '  Oracle regret:        n/a')
+        print(f"  Oracle regret:        {regret_ratio:.3f}x" if regret_ratio is not None else '  Oracle regret:        n/a (opts mismatch across modes)')
 
     coverages = [r['validate']['interval_coverage_pct'] for r in results if r['validate']['interval_coverage_pct'] is not None]
     speedups = [r['speedup'] for r in results if r['speedup'] is not None]

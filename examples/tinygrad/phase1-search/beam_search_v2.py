@@ -87,11 +87,17 @@ class EnhancedBeamCost:
             'timing_time_s': 0.0,
         }
         self._records = []
+        self._kernel_records = []  # list of per-kernel record lists
+        self._current_kernel_records = []  # records for the current beam_search call
+        self._kernel_count = 0
         self._var_vals = {}
         self._best_timed_s = math.inf
         self._best_timed_opts = None
         self._last_best_opts = None
         self._last_best_estimate_s = None
+        # Per-kernel best tracking for regret calculation
+        self._per_kernel_best = []  # list of (best_actual_s, best_opts) per kernel
+        self._per_kernel_returned = []  # list of (returned_opts, estimate_s) per kernel
 
     def _shape_bound(self, value) -> int:
         if isinstance(value, int):
@@ -327,7 +333,7 @@ class EnhancedBeamCost:
         return actual
 
     def _record_validate(self, entry: dict, actual_s: float):
-        self._records.append({
+        record = {
             'actual_s': actual_s,
             'interval_lo': entry['interval_lo'],
             'interval_hi': entry['interval_hi'],
@@ -339,7 +345,10 @@ class EnhancedBeamCost:
             'candidate': entry.get('candidate', {}),
             'opts': [str(opt) for opt in entry['scheduler'].applied_opts],
             'within_interval': entry['interval_lo'] <= actual_s <= entry['interval_hi'],
-        })
+            'kernel_id': self._kernel_count,
+        }
+        self._records.append(record)
+        self._current_kernel_records.append(record)
 
     def make_beam_search(self, sm):
         """Create a batch-aware replacement for tinygrad's `beam_search`."""
@@ -387,6 +396,10 @@ class EnhancedBeamCost:
                 rawbufs = sm._ensure_buffer_alloc(rawbufs)
                 _self._var_vals = {k.expr: int(k.vmax + k.vmin) // 2 for k in s.ast.variables()}
                 _self._iteration_records = []  # track per-iteration records for Spearman
+                _self._current_kernel_records = []  # fresh per-kernel record list
+                _self._kernel_count += 1
+                kernel_best_s = math.inf
+                kernel_best_opts = None
                 exiting, st = False, time.perf_counter()
                 dev = sm.Device[s.ren.device]
 
@@ -519,7 +532,7 @@ class EnhancedBeamCost:
                         timed.append((entry['scheduler'], actual))
                         if _self.mode == 'validate':
                             _self._record_validate(entry, actual)
-                            iter_records.append({'rank_score': entry['rank_score'], 'actual_s': actual})
+                        iter_records.append({'rank_score': entry['rank_score'], 'actual_s': actual})
                     if iter_records:
                         _self._iteration_records.append(iter_records)
 
@@ -580,6 +593,19 @@ class EnhancedBeamCost:
                 sm.diskcache_put('beam_search', key, beam[0][0].applied_opts)
             if sm.BEAM_DEBUG:
                 print(f"BEAM_SEARCH_V2: final tm={sm.time_to_str(beam[0][1], w=0)}, applied_opts={beam[0][0].applied_opts}")
+
+            # Finalize per-kernel tracking
+            returned_opts = tuple(str(opt) for opt in beam[0][0].applied_opts) if beam else None
+            returned_estimate = beam[0][1] if beam else None
+            _self._per_kernel_returned.append((returned_opts, returned_estimate))
+            _self._kernel_records.append(list(_self._current_kernel_records))
+            # Track per-kernel oracle (best timed across all validate records for this kernel)
+            if _self._current_kernel_records:
+                kr_best = min(_self._current_kernel_records, key=lambda r: r['actual_s'])
+                _self._per_kernel_best.append((kr_best['actual_s'], tuple(kr_best['opts'])))
+            else:
+                _self._per_kernel_best.append((math.inf, None))
+
             return beam[0][0]
 
         _enhanced_beam_search._records = self._records
