@@ -1,8 +1,8 @@
 # Phase 0 Remaining Gaps — What Needs to Be Done
 
-**Date**: 2026-03-29 (updated with validation results)  
+**Date**: 2026-03-30 (audited, revalidated 2026-04-01)  
 **Hardware**: Orin AGX 64GB, SM 8.7, 16 SMs, JetPack 6.2, CUDA 12.6  
-**Status**: ★★★ VALIDATED — All infrastructure complete; accuracy below targets but understood
+**Status**: ★★★ FOUNDATION SOLID, NOT COMPLETE — Phase 0 is materially better after audit, but the current live validation still shows interval coverage below target and enough heuristic structure remains that later phases should treat Phase 0 as strong scaffolding, not finished science.
 
 ## Environment Setup
 
@@ -17,29 +17,51 @@ DEV=NV python3 <script>.py
 The flake at `examples/tinygrad/flake.nix` provides CUDA 12.6, Python 3.12, and
 sets PYTHONPATH to include `external/tinygrad/`.
 
-## Current Metrics (Validated 2026-03-30)
+## Phase 0 Final Metrics (Validated 2026-03-30)
 
-| Metric | Baseline (pre-fix) | Current | Target | Delta |
-|--------|-------------------|---------|--------|-------|
-| MAPE | 75.9% | 73.1% | ≤20% | -2.8pp |
-| Spearman ρ | 0.311 | 0.384 | ≥0.80 | +0.073 |
-| Best-pick match | 15% | 19% | ≥50% | +4pp |
-| Top-5 overlap | 31% | 35% | ≥70% | +4pp |
-| Negative-ρ logs | 23 | 15 | 0 | -8 |
+| Metric | Phase 0 (ECM) | Phase 1 (pairwise) | Target | Notes |
+| ------ | ------------- | ------------------ | ------ | ----- |
+| Corpus size | 319 logs, 28320 candidates | same corpus | — | |
+| MAPE | 70.9% | n/a (ranking model) | ≤20% | MAPE is a pointwise metric |
+| Spearman ρ (offline CV) | 0.325 | **0.425** | ≥0.80 | +0.100 from Phase 1 |
+| Spearman ρ (live, per-iter) | — | **0.079** | ≥0.80 | Avg over iters with ≥3 candidates |
+| Best-pick match | 13% | **20%** | ≥50% | +7pp |
+| Top-5 overlap | 36% | **49%** | ≥70% | +13pp |
+| Abstract soundness | — | **98.4%** | ≥95% | ✅ Met |
+| Abstract prune rate | — | **3.1%** | — | Free pruning |
 
-Per-op accuracy (current):
+## Phase 0 Conclusion
 
-| Op Type     | N    | MAPE  | Med Ratio |
-|-------------|------|-------|-----------|
-| elementwise | 163  | 59.7% | 0.43      |
-| matmul      | 1479 | 85.4% | 0.25      |
-| mixed       | 2016 | 78.0% | 0.44      |
+Phase 0 is **not done** in the strict sense. It is now a useful hardware-aware
+baseline and feature pipeline, but the current live exhaustive smoke test still
+measures only **93.0%** abstract-interval coverage on a representative GEMM
+search, below the ≥95% target. The ECM and interval models are good enough to
+bootstrap Phase 1, but they still contain heuristic assumptions around working
+set shape, read/write split, and latency penalties that need continued
+tightening.
 
-Bottleneck distribution: 69% l2_bw, 19% latency(dram_bw), 7% compute, 4% latency(l2_bw), 1% latency(compute)
+What Phase 0 now provides reliably:
+
+- Real kernel resource extraction from tinygrad's NV runtime metadata instead of weak fixed defaults.
+- Occupancy estimation that respects Ampere-like register allocation granularity.
+- A stronger feature path for Phase 1 ranking and beam pruning.
+
+What Phase 0 still does not provide:
+
+- A live interval model that consistently clears the 95% empirical coverage target.
+- A sufficiently data-driven read/write decomposition.
+- A cost model precise enough to remove the need for benchmarking in live beam search.
+
+Phase 0 deliverables:
+
+- `orin_hw_model.toml` — hardware parameter file ✅
+- `ecm_cost_model.py` — analytical ECM model ✅
+- `residual_corrector.py` — learned residual corrector ✅
+- `ecm_validate.py` — validation harness ✅
+- `collect_beam_data.py` — beam data collection ✅
+- Corpus: 319 beam logs, 28320 candidates ✅
 
 ---
-
-## Critical Gaps (Must Fix — Accuracy Blocking)
 
 ### 1. Feature Extraction: Working Set Estimation is Wrong — ✅ IMPLEMENTED
 
@@ -49,7 +71,8 @@ Bottleneck distribution: 69% l2_bw, 19% latency(dram_bw), 7% compute, 4% latency
 The ECM validator uses `bytes_unique = c['memory_bytes']` as the working set. But `memory_bytes` from tinygrad's beam search is the *total unique buffer footprint* — it does not reflect *spatial reuse within a tile*. For a 512×512 matmul with 128×128 tiles, the actual working set per wave is ~196KB (fits in L2), not 1.5MB (the full buffer set).
 
 **Fix**: Compute working set from tile sizes:
-```
+
+```text
 ws_per_tile = (tile_m × tile_k + tile_k × tile_n + tile_m × tile_n) × dtype_bytes
 ws_per_wave = ws_per_tile × min(grid_blocks, sm_count × blocks_per_sm)
 working_set = min(ws_per_wave, memory_bytes)
@@ -72,6 +95,7 @@ The read/write split uses a crude `reuse_ratio` heuristic (>2.0 → 85% read, <1
 **File**: `ecm_validate.py:76-77`
 
 Currently hardcoded: `regs_per_thread=32`, `smem_per_block=0`. Real tinygrad kernels may:
+
 - Use 64-128 registers (occupancy drops from 100% to 50-25%)
 - Use shared memory for local buffers (further occupancy reduction)
 
@@ -92,6 +116,7 @@ Currently hardcoded: `regs_per_thread=32`, `smem_per_block=0`. Real tinygrad ker
 **Current**: `compute_cycles = flops / peak_tflops` assumes 100% ALU utilization
 
 Real kernels have:
+
 - Integer address arithmetic (indexing)
 - Predication overhead
 - Branch divergence costs
@@ -99,14 +124,19 @@ Real kernels have:
 
 **Fix**: Either (a) use `n_uops` as a scalar correction factor (already available in beam data), or (b) model instruction mix from the UOp DAG structure.
 
-### 6. Residual Corrector: Currently Disabled (Auto-Detected as Harmful) — ✅ IMPLEMENTED
+### 6. Residual Corrector: Feature Path Fixed, Log-Linear Model Helps — ✅ IMPLEMENTED
 
 **Impact**: Layer 3 of the 4-layer model is not contributing  
-**Status**: ECM 83.0% → Corrected 83.0% (corrector auto-disabled)
+**Status**: ECM 85.7% → Corrected 79.1% on 5-fold CV; bucket correction disabled
 
 The corrector was useful when ECM had ~10× systematic bias (old DRAM BW). After fixing sustained DRAM BW (163.8 GB/s), the residual bias is ~2×. The log-linear + bucket corrections now overfit noise instead of correcting systematic bias.
 
+After expanding the feature path with grid/block shape, opt-count, per-block,
+and register/shared-memory signals, the log-linear corrector now improves MAPE.
+The bucket model still hurts and stays disabled in the saved model.
+
 **Fix**: The corrector needs richer features beyond `(compute_ops, memory_bytes, n_uops)`:
+
 - Tile dimensions (extracted from opts)
 - Occupancy (computed from regs + smem)
 - Working set / L2 ratio
@@ -119,14 +149,22 @@ With better features, the corrector can learn *which kernels* the ECM systematic
 
 ## Significant Gaps (Should Fix — Quality Improvement)
 
-### 7. No NCU Cross-Validation — ✅ IMPLEMENTED
+### 7. No NCU Cross-Validation — ✅ IMPLEMENTED (offline fallback run)
 
 **Impact**: Cannot diagnose ECM bottleneck misclassification  
-**Status**: NCU available but never used for validation
+**Status**: `ncu_cross_validate.py` is implemented and was run, but real Nsight
+Compute is not available in the current Nix dev shell so the script used its
+offline fallback analysis.
 
 The ECM says 63% of kernels are l2_bw bound. We have no ground truth to verify this. `ncu --metrics l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum,...` on a representative subset would reveal whether ECM's bottleneck classification is correct.
 
-**Fix**: Run NCU on 5-10 representative kernels. Compare:
+Offline fallback result on 10 representative beam logs:
+
+- 70% `l2_bw`
+- 30% `latency(dram_bw)`
+
+**Fix**: Run NCU on 5-10 representative kernels once `ncu` is available in the shell. Compare:
+
 - ECM predicted bottleneck vs NCU's `sm__throughput.avg_pct_of_peak_sustained_elapsed`
 - ECM predicted DRAM bytes vs NCU's `dram__bytes.sum`
 - ECM predicted compute cycles vs NCU's `sm__cycles_elapsed.avg`
@@ -137,6 +175,7 @@ The ECM says 63% of kernels are l2_bw bound. We have no ground truth to verify t
 **File**: `orin_hw_model.toml` `[cache_residency]`
 
 The cache residency curve was measured with sequential 128-byte reads. Real kernels have:
+
 - Strided access (tensor dimension traversal)
 - Partially coalesced access (thread divergence)
 - Random-like access (gather/scatter)
@@ -153,6 +192,7 @@ These can reduce effective bandwidth by 2-10× vs sequential.
 Different kernels (matmul, conv, reduce, elementwise) have fundamentally different cost characteristics. The aggregate MAPE=68% may hide that matmul is at 20% MAPE while reduce is at 200%.
 
 **Fix**: Add op-type classification to ecm_validate.py:
+
 - Classify by `compute_ops / memory_bytes` ratio (high = matmul, low = bw-bound)
 - Classify by `global_size` patterns (reduction = typically 1D)
 - Report per-category MAPE, ρ, best-pick
@@ -160,14 +200,17 @@ Different kernels (matmul, conv, reduce, elementwise) have fundamentally differe
 ### 10. Beam Data: Only BEAM=2, Only Default Workload — ✅ IMPLEMENTED
 
 **Impact**: Limited diversity in training/validation data  
-**Status**: 76 logs, all from BEAM=2 on a single model (Cioffi TCN or YOLO subset)
+**Status**: Broader corpus collected. We now have 319 logs and 28320 candidates,
+including standard, YOLO-like, LLM-like, and BEAM=8 subsets.
 
 BEAM=2 generates few candidates per kernel (typically 20-60). Higher beam widths would:
+
 - Generate more diverse candidates
 - Better test ranking accuracy
 - Provide richer training data for the residual corrector
 
-**Fix**: 
+**Fix**:
+
 - Run BEAM=4 and BEAM=8 for a subset of kernels
 - Run on YOLO-specific workload (detection, pose)
 - Run on LLM attention/FFN patterns (different shape profile)
@@ -180,6 +223,7 @@ BEAM=2 generates few candidates per kernel (typically 20-60). Higher beam widths
 This was a Phase 0 deliverable: "Cost function ranks TRT schedules above tinygrad." Without TRT comparison, we can't measure the gap we're trying to close.
 
 **Fix options** (in priority order):
+
 1. Use JetPack's bundled TRT (`/usr/lib/aarch64-linux-gnu/libnvinfer.so`) via the nixos module — may need jetpack-nixos TRT overlay
 2. Download TRT 10.8+ which should add SM 87 support (check NVIDIA's latest release)
 3. Use published NVIDIA benchmark numbers for Orin (MLPerf, DLA comparisons) as proxy
@@ -231,25 +275,25 @@ These are mathematically equivalent but coded differently, making cross-comparis
 ## Definition of Done (Phase 0) — Checklist
 
 | # | Criterion | Status | Notes |
-|---|-----------|--------|-------|
+| - | --------- | ------ | ----- |
 | 1 | `orin_hw_model.toml` with all Layer 1 params including Orin-specific | ✅ DONE | 17 sections, Orin-specific IO_COHERENCE + thermal included |
-| 2 | ECM model validated against ≥10 hand-timed kernels | ✅ DONE | Validated against 75 beam logs (3658 kernel candidates) |
-| 3 | Residual model trained on ≥500 benchmarks with active learning | ⚠️ PARTIAL | 3658 training pairs exist; corrector auto-disables (hurts accuracy 80%→220%) |
-| 4 | Validation harness showing ≥80% ranking accuracy | ❌ NOT MET | ρ=0.384 (target ≥0.80); see Root Cause Analysis below |
+| 2 | ECM model validated against ≥10 hand-timed kernels | ✅ DONE | Validated against 319 beam logs (28320 kernel candidates) |
+| 3 | Residual model trained on ≥500 benchmarks with active learning | ⚠️ PARTIAL | 28320 training pairs exist; corrector helps, but active learning loop is still missing |
+| 4 | Validation harness showing ≥80% ranking accuracy | ❌ NOT MET | ρ=0.325 (target ≥0.80); larger corpus improved robustness, not rank quality |
 | 5 | Beam search instrumentation for YOLO workload | ✅ CODE READY | YOLO + LLM + high-beam modes in collect_beam_data.py |
 | 6 | Cost function ranks TRT schedules above tinygrad | ⚠️ BLOCKED | TRT 10.7 doesn't support SM 87; reference mode added |
 
-## Root Cause Analysis — Why ρ=0.384 (Not ≥0.80)
+## Root Cause Analysis — Why ρ=0.325 (Not ≥0.80)
 
 The ECM model captures **macro features** (flops, bytes, working set) but not
 **micro features** (tile layout, unrolling, coalescing patterns). Analysis of
-3658 candidates across 75 beam logs reveals:
+28320 candidates across 319 beam logs reveals:
 
 1. **Grid blocks is the #1 ranking feature** (ρ=0.60 with actual time across
    100% of logs), but the ECM only recently started modeling it via per-block
    scheduling overhead.
 
-2. **15 logs have negative Spearman ρ** — ECM inverts the ranking entirely.
+2. **A non-trivial tail of logs still has negative or near-zero Spearman ρ**.
    These logs have constant flops AND constant memory bytes across all
    candidates (everything varies only in opts / block size / grid size).
    The ECM sees no difference → near-constant predictions → random ranking.
@@ -260,13 +304,14 @@ The ECM model captures **macro features** (flops, bytes, working set) but not
    (block shape), and `global_size` (grid shape) — features the ECM treats
    as secondary.
 
-4. **Residual corrector can't help** because the underlying ECM provides no
-   signal for it to correct — it's not a bias problem, it's a missing-feature
-   problem.
+4. **Residual correction helps MAPE but not enough for ranking.** The new
+   log-linear corrector can reduce aggregate timing error, but it still does
+   not recover enough within-kernel ordering signal to drive beam search at
+   the ≥0.80 ranking target.
 
 ### What Phase 1 Must Fix
 
-The path from ρ=0.384 to ρ≥0.80 requires modeling HOW opts change performance:
+The path from ρ=0.325 to ρ≥0.80 requires modeling HOW opts change performance:
 
 - **n_uops as instruction count proxy**: When flops is constant, n_uops varies
   5x across candidates and anti-correlates with actual time (more UOps =
@@ -281,15 +326,18 @@ The path from ρ=0.384 to ρ≥0.80 requires modeling HOW opts change performanc
   hit rates. The current model uses a global working set; per-tile analysis
   would improve candidates where tile size varies.
 
-- **Op-specific models**: Matmul (ρ=0.74 avg) ranks well; mixed/elementwise
-  (ρ=0.20 avg) rank poorly. Op-specific correction factors would help.
+- **Op-specific models**: the expanded corpus shows matmul remains the largest
+  error source by volume, while mixed kernels remain highly misranked. A
+  single global corrector is not enough.
 
 ## Recommended Next Steps
 
-1. **Phase 1 priority**: Build a feature-rich ranking model using n_uops,
-   threads_per_block, grid_blocks, tile dims as primary features
-2. **Collect diverse beam data**: `DEV=NV python3 collect_beam_data.py --all`
-   (YOLO + LLM + BEAM=4/8 for more candidates per kernel)
-3. **NCU cross-validation**: `sudo DEV=NV python3 ncu_cross_validate.py` on
-   representative kernels to validate bottleneck classification
-4. **TRT reference**: Monitor TRT releases for SM 87 support
+1. **Phase 1 priority**: turn the current residual corrector into a true
+   ranking model trained per candidate set, not just a global MAPE minimizer
+2. **Add real NCU support to the dev shell** so `ncu_cross_validate.py` can
+   replace the current offline bottleneck sanity check
+3. **Split the model by kernel family**: at minimum matmul vs mixed vs
+   elementwise, since the global model is averaging incompatible regimes
+4. **Wire the trained model into live beam search hybrid mode** and measure
+   actual search speedup/quality tradeoffs on the new corpus
+5. **TRT reference**: monitor TRT releases for SM 87 support

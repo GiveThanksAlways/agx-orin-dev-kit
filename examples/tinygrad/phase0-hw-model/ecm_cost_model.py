@@ -20,6 +20,124 @@ except ImportError:
     import tomli as tomllib
 
 
+DEFAULT_REGS_PER_THREAD = 64
+
+
+def _round_up(value: int, quantum: int) -> int:
+    if quantum <= 0:
+        return value
+    return ((value + quantum - 1) // quantum) * quantum
+
+
+def _read_nested_attr(obj, *path):
+    cur = obj
+    for part in path:
+        if cur is None or not hasattr(cur, part):
+            return None
+        cur = getattr(cur, part)
+    return cur
+
+
+def _coerce_int(value, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def extract_kernel_resources(lib, default_regs_per_thread: int = DEFAULT_REGS_PER_THREAD) -> tuple[int, int]:
+    """Best-effort extraction of register and shared-memory usage from tinygrad runtimes."""
+    reg_paths = [
+        ('func', 'num_regs'),
+        ('func', 'regs'),
+        ('num_regs',),
+        ('regs_usage',),
+        ('regs',),
+    ]
+    smem_paths = [
+        ('func', 'shared_mem'),
+        ('func', 'shared'),
+        ('shared_mem',),
+        ('shmem_usage',),
+        ('shared',),
+        ('smem',),
+    ]
+
+    regs = default_regs_per_thread
+    for path in reg_paths:
+        value = _read_nested_attr(lib, *path)
+        if value is None:
+            continue
+        value = _coerce_int(value, 0)
+        if value > 0:
+            regs = value
+            break
+
+    smem = 0
+    for path in smem_paths:
+        value = _read_nested_attr(lib, *path)
+        if value is None:
+            continue
+        value = _coerce_int(value, 0)
+        if value >= 0:
+            smem = value
+            break
+
+    return regs, smem
+
+
+def sanitize_launch_config(hw, threads_per_block, regs_per_thread, smem_per_block) -> tuple[int, int, int]:
+    """Clamp launch metadata to sane values for occupancy modeling."""
+    tpb = _coerce_int(threads_per_block, 1)
+    tpb = min(max(tpb, 1), max(hw.max_threads_per_block, 1))
+
+    regs = _coerce_int(regs_per_thread, DEFAULT_REGS_PER_THREAD)
+    if regs <= 0:
+        regs = DEFAULT_REGS_PER_THREAD
+    regs = min(regs, max(hw.max_regs_per_thread, 1))
+
+    smem = _coerce_int(smem_per_block, 0)
+    smem = max(smem, 0)
+    if hw.smem_max_bytes > 0:
+        smem = min(smem, hw.smem_max_bytes)
+
+    return tpb, regs, smem
+
+
+def resident_launch_state(hw, threads_per_block, regs_per_thread, smem_per_block) -> dict:
+    """Estimate resident blocks/warps per SM using Ampere-like allocation granularity."""
+    tpb, regs, smem = sanitize_launch_config(hw, threads_per_block, regs_per_thread, smem_per_block)
+    warps_per_block = max(math.ceil(tpb / hw.warp_size), 1)
+
+    blocks_by_limit = max(hw.max_blocks_per_sm, 1)
+    blocks_by_threads = max(hw.max_threads_per_block // tpb, 1)
+
+    regs_per_warp = _round_up(max(regs, 1) * hw.warp_size, 256)
+    warps_by_regs = max(hw.regs_per_sm // max(regs_per_warp, 1), 1)
+    blocks_by_regs = max(warps_by_regs // warps_per_block, 1)
+
+    if smem > 0 and hw.smem_max_bytes > 0:
+        smem_aligned = _round_up(smem, 128)
+        blocks_by_smem = max(hw.smem_max_bytes // max(smem_aligned, 1), 1)
+    else:
+        blocks_by_smem = hw.max_blocks_per_sm
+
+    resident_blocks = min(blocks_by_limit, blocks_by_threads, blocks_by_regs,
+                          max(blocks_by_smem, 1))
+    resident_blocks = max(resident_blocks, 1)
+    active_warps = min(resident_blocks * warps_per_block, hw.max_warps_per_sm)
+
+    return {
+        'threads_per_block': tpb,
+        'regs_per_thread': regs,
+        'smem_per_block': smem,
+        'warps_per_block': warps_per_block,
+        'resident_blocks_per_sm': resident_blocks,
+        'active_warps_per_sm': active_warps,
+        'occupancy': active_warps / max(hw.max_warps_per_sm, 1),
+    }
+
+
 def load_hw_model(toml_path=None):
     """Load orin_hw_model.toml into a dict."""
     if toml_path is None:
@@ -40,7 +158,7 @@ class OrinHWModel:
 
         # DRAM
         self.dram_read_gbps = hw['dram'].get('sustained_read_gbps', hw['dram']['sequential_read_gbps'])
-        self.dram_write_gbps = hw['dram'].get('sustained_read_gbps', hw['dram']['sequential_write_gbps'])
+        self.dram_write_gbps = hw['dram'].get('sustained_write_gbps', hw['dram']['sequential_write_gbps'])
         self.dram_latency_ns = hw['dram']['random_access_latency_ns']
         self.dram_latency_cycles = self.dram_latency_ns * self.gpu_clock_ghz
 
@@ -179,29 +297,8 @@ class ECMCostModel:
 
     def occupancy(self, threads_per_block, regs_per_thread, smem_per_block):
         """Compute SM occupancy as fraction of max warps."""
-        warps_per_block = math.ceil(threads_per_block / self.hw.warp_size)
-
-        # Block limit
-        blocks_by_limit = self.hw.max_blocks_per_sm
-        warps_by_block_limit = blocks_by_limit * warps_per_block
-
-        # Register limit
-        if regs_per_thread > 0:
-            threads_by_regs = self.hw.regs_per_sm // regs_per_thread
-            warps_by_regs = threads_by_regs // self.hw.warp_size
-        else:
-            warps_by_regs = self.hw.max_warps_per_sm
-
-        # Shared memory limit
-        if smem_per_block > 0:
-            blocks_by_smem = self.hw.smem_max_bytes // smem_per_block
-            warps_by_smem = blocks_by_smem * warps_per_block
-        else:
-            warps_by_smem = self.hw.max_warps_per_sm
-
-        active_warps = min(warps_by_block_limit, warps_by_regs,
-                           warps_by_smem, self.hw.max_warps_per_sm)
-        return active_warps / self.hw.max_warps_per_sm
+        return resident_launch_state(self.hw, threads_per_block, regs_per_thread,
+                                     smem_per_block)['occupancy']
 
     def latency_bound_penalty(self, active_warps_per_sm, memory_latency_cycles):
         """
@@ -264,6 +361,9 @@ class ECMCostModel:
         if grid_blocks is None:
             grid_blocks = hw.sm_count * 4  # reasonable default
 
+        threads_per_block, regs_per_thread, smem_per_block = sanitize_launch_config(
+            hw, threads_per_block, regs_per_thread, smem_per_block)
+
         # ── Compute cycles ────────────────────────────────────────────
         if use_tensor_cores:
             if dtype == 'fp16':
@@ -319,8 +419,10 @@ class ECMCostModel:
             smem_cycles = smem_total_bytes / (hw.smem_bw_gbps * 1e9) * hw.gpu_clock_ghz * 1e9
 
         # ── Occupancy & latency hiding ────────────────────────────────
-        occ = self.occupancy(threads_per_block, regs_per_thread, smem_per_block)
-        active_warps_per_sm = occ * hw.max_warps_per_sm
+        launch_state = resident_launch_state(hw, threads_per_block, regs_per_thread,
+                             smem_per_block)
+        occ = launch_state['occupancy']
+        active_warps_per_sm = launch_state['active_warps_per_sm']
 
         # Memory latency to hide depends on cache level
         if working_set_bytes <= hw.l2_size_bytes:

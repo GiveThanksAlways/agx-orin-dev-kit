@@ -50,7 +50,23 @@ class BeamCostFunction:
         self._original_time_program = None
         self._stats = {'predicted': 0, 'timed': 0, 'skipped': 0}
 
-    def predict_from_program_spec(self, p, var_vals) -> float:
+    def _extract_kernel_attrs(self, lib) -> tuple[int, int]:
+        regs_per_thread = 32
+        smem_bytes = 0
+        try:
+            if hasattr(lib, 'func') and hasattr(lib.func, 'num_regs'):
+                regs_per_thread = int(lib.func.num_regs)
+            elif hasattr(lib, 'regs'):
+                regs_per_thread = int(lib.regs)
+            if hasattr(lib, 'func') and hasattr(lib.func, 'shared_mem'):
+                smem_bytes = int(lib.func.shared_mem)
+            elif hasattr(lib, 'shared'):
+                smem_bytes = int(lib.shared)
+        except Exception:
+            pass
+        return regs_per_thread, smem_bytes
+
+    def predict_from_program_spec(self, p, lib, var_vals) -> float:
         """Predict execution time from a ProgramSpec."""
         from tinygrad.uop.ops import sym_infer
 
@@ -58,6 +74,9 @@ class BeamCostFunction:
         ops = sym_infer(est.ops, var_vals) if hasattr(est.ops, 'ssimplify') else int(est.ops)
         lds = sym_infer(est.lds, var_vals) if hasattr(est.lds, 'ssimplify') else int(est.lds)
         mem = sym_infer(est.mem, var_vals) if hasattr(est.mem, 'ssimplify') else int(est.mem)
+
+        regs_per_thread, smem_bytes = self._extract_kernel_attrs(lib)
+        uses_tensor_cores = any('TC' in str(o) for o in (p.applied_opts or []))
 
         # Build candidate dict
         candidate = {
@@ -70,6 +89,9 @@ class BeamCostFunction:
             'local_size': ([sym_infer(s, var_vals) if not isinstance(s, int) else s
                             for s in p.local_size] if p.local_size else None),
             'opts': [str(o) for o in (p.applied_opts or [])],
+            'regs_per_thread': regs_per_thread,
+            'smem_bytes': smem_bytes,
+            'uses_tensor_cores': uses_tensor_cores,
         }
 
         predicted_time = self.corrector.predict(candidate)
@@ -80,7 +102,7 @@ class BeamCostFunction:
         """Create a _time_program replacement that uses prediction only."""
 
         def _predicted_time_program(p, lib, var_vals, rawbufs, **kwargs):
-            predicted = self.predict_from_program_spec(p, var_vals)
+            predicted = self.predict_from_program_spec(p, lib, var_vals)
             cnt = kwargs.get('cnt', 3)
             return [predicted] * cnt
 
@@ -95,27 +117,24 @@ class BeamCostFunction:
 
         _self = self
         _original = self._original_time_program
-        _batch_count = [0]
+        batch_size = max(int(os.getenv('BEAM', '1')), 1)
+        timed_per_batch = min(top_k, batch_size)
+        state = {'position': 0}
 
         def _hybrid_time_program(p, lib, var_vals, rawbufs, **kwargs):
-            predicted = _self.predict_from_program_spec(p, var_vals)
+            predicted = _self.predict_from_program_spec(p, lib, var_vals)
 
-            # Reset counter each batch (beam iteration produces ~beam_width candidates)
-            _batch_count[0] += 1
-            if _batch_count[0] <= top_k:
+            idx_in_batch = state['position'] % batch_size
+            state['position'] += 1
+
+            if idx_in_batch < timed_per_batch:
                 _self._stats['timed'] += 1
                 actual = _original(p, lib, var_vals, rawbufs, **kwargs)
-                # Reset after timing top_k so next iteration can also time
-                if _batch_count[0] == top_k:
-                    _batch_count[0] = 0
                 return actual
-            else:
-                # Use prediction
-                _self._stats['skipped'] += 1
-                cnt = kwargs.get('cnt', 3)
-                # Reset batch counter for next iteration
-                _batch_count[0] = 0
-                return [predicted] * cnt
+
+            _self._stats['skipped'] += 1
+            cnt = kwargs.get('cnt', 3)
+            return [predicted] * cnt
 
         return _hybrid_time_program
 
@@ -128,7 +147,7 @@ class BeamCostFunction:
         _pairs = []
 
         def _validate_time_program(p, lib, var_vals, rawbufs, **kwargs):
-            predicted = _self.predict_from_program_spec(p, var_vals)
+            predicted = _self.predict_from_program_spec(p, lib, var_vals)
             tms = _original(p, lib, var_vals, rawbufs, **kwargs)
             actual = min(tms)
 

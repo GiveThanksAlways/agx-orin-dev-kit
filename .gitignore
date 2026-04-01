@@ -41,6 +41,11 @@ examples/yolo-camera/*.mp4
 # Rust build artifacts
 target/
 
+# Lean/Lake build artifacts
+.lake/
+*.olean
+*.ilean
+
 # Compiled C/C++ benchmarks
 examples/learned-inertial-odometry/bench_trt_variants
 examples/learned-inertial-odometry/bench_multi_model

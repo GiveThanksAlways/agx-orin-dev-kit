@@ -12,7 +12,7 @@ search loop and stays resilient to upstream changes.
 
 Usage:
     # Inside nix shell: cd examples/tinygrad && nix develop && cd phase0-hw-model
-    NV=1 BEAM=2 python3 beam_instrument.py          # self-test
+    DEV=NV BEAM=2 python3 beam_instrument.py        # self-test
     # Or from your own script:
     from beam_instrument import install_hook, get_training_pairs
     install_hook()
@@ -30,6 +30,9 @@ if os.path.isdir(TINYGRAD_ROOT):
 
 HERE = Path(__file__).parent
 LOG_DIR = HERE / 'results' / 'beam_logs'
+
+sys.path.insert(0, os.path.dirname(__file__))
+from ecm_cost_model import DEFAULT_REGS_PER_THREAD, extract_kernel_resources
 
 
 # ── Data structures ──────────────────────────────────────────────────────────
@@ -93,21 +96,8 @@ def _hooked_time_program(p, lib, var_vals, rawbufs, **kwargs):
     mem_val = sym_infer(est.mem, var_vals) if hasattr(est.mem, 'ssimplify') else int(est.mem)
 
     # --- Gap #3: Extract register count and shared memory from compiled kernel ---
-    regs_per_thread = 32  # default
-    smem_bytes = 0
-    try:
-        # Try to get function attributes from the compiled library
-        if hasattr(lib, 'func') and hasattr(lib.func, 'num_regs'):
-            regs_per_thread = lib.func.num_regs
-        elif hasattr(lib, 'regs'):
-            regs_per_thread = lib.regs
-        # Try smem
-        if hasattr(lib, 'func') and hasattr(lib.func, 'shared_mem'):
-            smem_bytes = lib.func.shared_mem
-        elif hasattr(lib, 'shared'):
-            smem_bytes = lib.shared
-    except Exception:
-        pass
+    regs_per_thread, smem_bytes = extract_kernel_resources(
+        lib, default_regs_per_thread=DEFAULT_REGS_PER_THREAD)
 
     # --- Gap #4: Detect tensor core usage from opts ---
     opts_strs = [str(o) for o in (p.applied_opts or [])]

@@ -17,7 +17,7 @@ import sys, os, json, math, glob
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(__file__))
-from ecm_cost_model import ECMCostModel, OrinHWModel
+from ecm_cost_model import ECMCostModel, OrinHWModel, DEFAULT_REGS_PER_THREAD, resident_launch_state
 
 
 def _parse_tile_dims(opts: list[str]) -> dict:
@@ -89,10 +89,14 @@ def _estimate_working_set(c: dict, opts_info: dict, hw) -> int:
     gs = c.get('global_size', [1, 1, 1])
     ls = c.get('local_size', None) or [1, 1, 1]
     tpb = max(ls[0] * ls[1] * ls[2], 1)
-    grid = max(1, (gs[0] * gs[1] * gs[2]) // tpb)
+    grid = max(1, math.ceil((gs[0] * gs[1] * gs[2]) / tpb))
 
-    # Active blocks in one wave (occupancy-limited)
-    active_blocks = min(grid, hw.sm_count * hw.max_blocks_per_sm)
+    regs_per_thread = c.get('regs_per_thread', DEFAULT_REGS_PER_THREAD)
+    smem_per_block = c.get('smem_bytes', 0)
+    launch_state = resident_launch_state(hw, tpb, regs_per_thread, smem_per_block)
+
+    # Active blocks in one wave (occupancy-limited, not just architectural max)
+    active_blocks = min(grid, hw.sm_count * launch_state['resident_blocks_per_sm'])
     wave_fraction = active_blocks / max(grid, 1)
 
     tile = opts_info['tile']
@@ -118,7 +122,7 @@ def _estimate_working_set(c: dict, opts_info: dict, hw) -> int:
     # Conservative bounds:
     # - Floor: at least 1/4 of unique bytes (avoid placing everything in L2)
     # - Ceiling: never exceed unique bytes
-    floor = max(bytes_unique // 4, 4096)
+    floor = max(bytes_unique // 8, 4096)
     return max(min(ws_per_wave, bytes_unique), floor)
 
 
@@ -192,7 +196,7 @@ def ecm_predict_from_candidate(model: ECMCostModel, c: dict) -> dict:
     gs = c.get('global_size', [1, 1, 1])
     ls = c.get('local_size', None) or [1, 1, 1]
     threads_per_block = ls[0] * ls[1] * ls[2]
-    grid_blocks = max(1, (gs[0] * gs[1] * gs[2]) // max(threads_per_block, 1))
+    grid_blocks = max(1, math.ceil((gs[0] * gs[1] * gs[2]) / max(threads_per_block, 1)))
 
     # --- Gap #4: Robust TC detection ---
     use_tc = c.get('uses_tensor_cores', opts_info['has_tc'])
@@ -201,7 +205,7 @@ def ecm_predict_from_candidate(model: ECMCostModel, c: dict) -> dict:
     dtype = c.get('dtype', 'fp16')
 
     # --- Gap #3: Use actual register/smem counts if available ---
-    regs_per_thread = c.get('regs_per_thread', 32)
+    regs_per_thread = c.get('regs_per_thread', DEFAULT_REGS_PER_THREAD)
     smem_per_block = c.get('smem_bytes', 0)
 
     # --- Gap #5: Instruction-level correction via n_uops ---

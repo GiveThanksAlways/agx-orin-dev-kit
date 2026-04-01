@@ -29,6 +29,41 @@ from ecm_cost_model import ECMCostModel, OrinHWModel
 
 # ── Feature extraction ───────────────────────────────────────────────────────
 
+def _parse_opts(opts: list) -> dict:
+    """Extract lightweight schedule features from tinygrad opt strings."""
+    counts = {'LOCAL': 0, 'UPCAST': 0, 'GROUP': 0, 'UNROLL': 0, 'THREAD': 0}
+    sizes = {'LOCAL': [], 'UPCAST': [], 'GROUP': [], 'UNROLL': [], 'THREAD': []}
+
+    for opt in opts:
+        parts = str(opt).split()
+        if not parts:
+            continue
+        kind = parts[0].upper()
+        if kind not in counts:
+            continue
+        counts[kind] += 1
+        if len(parts) >= 3:
+            try:
+                sizes[kind].append(int(parts[2]))
+            except ValueError:
+                pass
+
+    def product(vals):
+        out = 1
+        for val in vals:
+            out *= val
+        return out
+
+    return {
+        'counts': counts,
+        'max_local': max(sizes['LOCAL'], default=1),
+        'max_upcast': max(sizes['UPCAST'], default=1),
+        'max_group': max(sizes['GROUP'], default=1),
+        'local_volume': product(sizes['LOCAL']) if sizes['LOCAL'] else 1,
+        'upcast_volume': product(sizes['UPCAST']) if sizes['UPCAST'] else 1,
+        'group_volume': product(sizes['GROUP']) if sizes['GROUP'] else 1,
+    }
+
 def extract_features(candidate: dict, ecm_pred: dict) -> dict:
     """Extract features for the residual model from a candidate + ECM prediction.
 
@@ -61,7 +96,7 @@ def extract_features(candidate: dict, ecm_pred: dict) -> dict:
     ws_log2 = math.log2(max(working_set, 1))
 
     # Grid size
-    grid_blocks = total_threads // max(threads_per_block, 1) if threads_per_block > 0 else 1
+    grid_blocks = math.ceil(total_threads / max(threads_per_block, 1)) if threads_per_block > 0 else 1
 
     # Opts encoding: count each opt type
     opts = candidate.get('opts', [])
@@ -72,6 +107,7 @@ def extract_features(candidate: dict, ecm_pred: dict) -> dict:
     has_group = any('GROUP' in str(o) for o in opts)
     has_thread = any('THREAD' in str(o) for o in opts)
     n_opts = len(opts)
+    opt_meta = _parse_opts(opts)
 
     op_type = candidate.get('op_type', 'unknown')
 
@@ -107,6 +143,10 @@ def extract_features(candidate: dict, ecm_pred: dict) -> dict:
     lat_penalty = ecm_pred.get('latency_penalty', 1.0)
 
     warp_util = min(threads_per_block, 32) / 32.0 if threads_per_block > 0 else 0.0
+    grid_per_sm = grid_blocks / 16.0
+    mem_per_thread = lds / max(total_threads, 1)
+    flops_per_block = flops / max(grid_blocks, 1)
+    uops_per_block = n_uops / max(grid_blocks, 1)
 
     # Register/smem info (if available from beam_instrument)
     regs = candidate.get('regs_per_thread', 32)
@@ -129,6 +169,11 @@ def extract_features(candidate: dict, ecm_pred: dict) -> dict:
         'has_unroll': float(has_unroll),
         'has_group': float(has_group),
         'has_thread': float(has_thread),
+        'n_local_opts': float(opt_meta['counts']['LOCAL']),
+        'n_upcast_opts': float(opt_meta['counts']['UPCAST']),
+        'n_group_opts': float(opt_meta['counts']['GROUP']),
+        'n_unroll_opts': float(opt_meta['counts']['UNROLL']),
+        'n_thread_opts': float(opt_meta['counts']['THREAD']),
         'is_matmul': float(op_type in ('matmul', 'matmul_tc')),
         'is_elementwise': float(op_type == 'elementwise'),
         'is_reduce': float(op_type == 'reduce'),
@@ -148,6 +193,19 @@ def extract_features(candidate: dict, ecm_pred: dict) -> dict:
         'log_eff_bw': math.log2(max(eff_bw, 0.01)),
         'latency_penalty': lat_penalty,
         'warp_utilization': warp_util,
+        'grid_per_sm': grid_per_sm,
+        'log_mem_per_thread': math.log2(max(mem_per_thread, 1e-6)),
+        'log_flops_per_block': math.log2(max(flops_per_block, 1)),
+        'log_uops_per_block': math.log2(max(uops_per_block, 1e-6)),
+        'log_block_x': math.log2(max(ls[0], 1)),
+        'log_block_y': math.log2(max(ls[1], 1)),
+        'log_block_z': math.log2(max(ls[2], 1)),
+        'log_max_local_opt': math.log2(max(opt_meta['max_local'], 1)),
+        'log_max_upcast_opt': math.log2(max(opt_meta['max_upcast'], 1)),
+        'log_max_group_opt': math.log2(max(opt_meta['max_group'], 1)),
+        'log_local_volume': math.log2(max(opt_meta['local_volume'], 1)),
+        'log_upcast_volume': math.log2(max(opt_meta['upcast_volume'], 1)),
+        'log_group_volume': math.log2(max(opt_meta['group_volume'], 1)),
         'log_regs': math.log2(max(regs, 1)),
         'log_smem': math.log2(max(smem, 1)),
     }

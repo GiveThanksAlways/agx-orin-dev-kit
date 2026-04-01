@@ -15,9 +15,9 @@ to published NVIDIA benchmark numbers for Orin AGX 64GB as reference baselines.
 
 Usage (inside nix shell: cd examples/tinygrad && nix develop):
     cd phase0-hw-model
-    NV=1 python3 trt_competitive.py
-    NV=1 python3 trt_competitive.py --skip-trt    # use cached / reference
-    NV=1 python3 trt_competitive.py --ref-only     # only show reference comparison
+    DEV=NV python3 trt_competitive.py
+    DEV=NV python3 trt_competitive.py --skip-trt   # use cached / reference
+    DEV=NV python3 trt_competitive.py --ref-only   # only show reference comparison
 """
 import sys, os, time, json, math, argparse, struct, subprocess, tempfile
 from pathlib import Path
