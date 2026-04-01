@@ -47,11 +47,16 @@ class EnhancedBeamCost:
         self.precompile_score_margin = float(os.getenv('BEAM_V2_PRECOMPILE_SCORE_MARGIN', '0.25'))
         self.max_compiled = max(
             self.max_timed,
-            int(os.getenv('BEAM_V2_MAX_COMPILED', str(max(self.max_timed * 3, self.max_timed + 12)))),
+            int(os.getenv('BEAM_V2_MAX_COMPILED', str(self.max_timed + 4))),
         )
+        # max_prepared controls how many candidates get the expensive get_program call.
+        # On NV backend, get_program already includes compilation, so max_prepared
+        # and max_compiled are effectively the same gate.
+        # Offline beam-pruning shows K=20 is 1.001x median regret with the GBDT
+        # ranker, so max_prepared slightly above max_timed is safe.
         self.max_prepared = max(
             self.max_compiled,
-            int(os.getenv('BEAM_V2_MAX_PREPARED', str(max(self.max_compiled * 2, 96)))),
+            int(os.getenv('BEAM_V2_MAX_PREPARED', str(self.max_compiled))),
         )
 
         # Try GBDT ranker first (higher accuracy), fall back to linear
@@ -415,7 +420,20 @@ class EnhancedBeamCost:
                     seen_programs = set()
                     uops_max = sm.getenv('BEAM_UOPS_MAX', 3000)
 
+                    # In enhanced mode, sort candidates by scheduler priority
+                    # so the most promising ones get built first, enabling
+                    # early-stopping once we have enough quality candidates.
+                    is_enhanced = _self.mode not in {'validate', 'abstract_only'}
+                    if is_enhanced and len(candidate_pool) > _self.max_compiled:
+                        candidate_pool = sorted(candidate_pool, key=_self._scheduler_priority)
+
                     for i, scheduler in enumerate(candidate_pool):
+                        # Early stopping: once we've successfully built enough
+                        # programs, skip the remaining low-priority candidates.
+                        if is_enhanced and len(prepared_entries) >= _self.max_prepared:
+                            _self._stats['prepare_skipped'] += len(candidate_pool) - i
+                            break
+
                         build_st = time.perf_counter()
                         try:
                             p = sm.get_program(scheduler.copy().get_optimized_ast(name_override='test'), scheduler.ren)
