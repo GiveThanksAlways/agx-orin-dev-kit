@@ -2,12 +2,15 @@
 
 Runs each workload in fresh subprocesses, compares enhanced mode against the
 validate oracle, and reports:
-  - live interval coverage
-  - end-to-end speedup
-  - compile/build/timing stage shares
-  - true regret of the returned enhanced schedule vs the validate oracle
+    - live interval coverage
+    - end-to-end speedup
+    - compile/build/timing stage shares
+    - true regret of the returned enhanced schedule vs the validate oracle
+
+The benchmark now supports repeated paired trials with fixed seeds so wall-clock
+claims are based on medians instead of a single noisy run.
 """
-import json, os, subprocess, sys, time
+import json, os, random, statistics, subprocess, sys, time
 
 
 def _rank_values(vals):
@@ -51,17 +54,26 @@ def _opts_key(opts):
     return ' || '.join(opts)
 
 
-def _run_single(mode: str, workload_name: str, top_k: int = 8):
+def _run_single(mode: str, workload_name: str, top_k: int = 8, seed: int = 0):
     os.environ['DEV'] = 'NV'
     os.environ['BEAM'] = '2'
     os.environ['IGNORE_BEAM_CACHE'] = '1'
 
     from beam_search_v2 import install
+    from tinygrad import Tensor
     import tinygrad.codegen.opt.search as sm
 
     workloads = _get_workloads()
     if workload_name not in workloads:
         raise KeyError(f"unknown workload: {workload_name}")
+
+    random.seed(seed)
+    try:
+        import numpy as np
+        np.random.seed(seed)
+    except Exception:
+        pass
+    Tensor.manual_seed(seed)
 
     cost = install(mode=mode, top_k=top_k)
 
@@ -109,6 +121,7 @@ def _run_single(mode: str, workload_name: str, top_k: int = 8):
     summary = {
         'mode': mode,
         'workload': workload_name,
+        'seed': seed,
         'wall_s': wall,
         'stats': dict(cost._stats),
         'records': len(records),
@@ -131,9 +144,9 @@ def _run_single(mode: str, workload_name: str, top_k: int = 8):
     print(json.dumps(summary))
 
 
-def _invoke_mode(mode: str, workload_name: str, top_k: int = 8) -> dict:
+def _invoke_mode(mode: str, workload_name: str, top_k: int = 8, seed: int = 0) -> dict:
     proc = subprocess.run(
-        [sys.executable, __file__, '--single', mode, workload_name, str(top_k)],
+        [sys.executable, __file__, '--single', mode, workload_name, str(top_k), str(seed)],
         check=True,
         capture_output=True,
         text=True,
@@ -200,51 +213,105 @@ def _calc_regret(validate: dict, enhanced: dict):
     return math.exp(log_sum / len(regrets))
 
 
+def _median(vals: list[float]) -> float | None:
+    clean = [v for v in vals if v is not None]
+    return statistics.median(clean) if clean else None
+
+
+def _p90(vals: list[float]) -> float | None:
+    clean = sorted(v for v in vals if v is not None)
+    if not clean:
+        return None
+    idx = min(len(clean) - 1, int(0.9 * (len(clean) - 1)))
+    return clean[idx]
+
+
+def _mean(vals: list[float]) -> float | None:
+    clean = [v for v in vals if v is not None]
+    return sum(clean) / len(clean) if clean else None
+
+
+def _format_num(val: float | None, fmt: str) -> str:
+    return fmt.format(val) if val is not None else 'n/a'
+
+
 def main():
     workloads = list(_get_workloads().keys())
     if '--workload' in sys.argv:
         workloads = [sys.argv[sys.argv.index('--workload') + 1]]
+    repeats = int(sys.argv[sys.argv.index('--repeats') + 1]) if '--repeats' in sys.argv else 3
+    seed_base = int(sys.argv[sys.argv.index('--seed-base') + 1]) if '--seed-base' in sys.argv else 0
+    top_k = int(sys.argv[sys.argv.index('--top-k') + 1]) if '--top-k' in sys.argv else 8
 
     results = []
     for workload_name in workloads:
         print('=' * 72)
         print(f'WORKLOAD: {workload_name}')
         print('=' * 72)
-        validate = _invoke_mode('validate', workload_name)
-        enhanced = _invoke_mode('enhanced', workload_name)
+        trial_rows = []
+        for rep in range(repeats):
+            seed = seed_base + rep
+            validate = _invoke_mode('validate', workload_name, top_k=top_k, seed=seed)
+            enhanced = _invoke_mode('enhanced', workload_name, top_k=top_k, seed=seed)
 
-        regret_ratio = _calc_regret(validate, enhanced)
-        compile_reduction = None
-        build_reduction = None
-        if validate['stats']['compiled'] > 0:
-            compile_reduction = 100.0 * (1.0 - enhanced['stats']['compiled'] / validate['stats']['compiled'])
-        if validate['stats']['programs_built'] > 0:
-            build_reduction = 100.0 * (1.0 - enhanced['stats']['programs_built'] / validate['stats']['programs_built'])
-        speedup = validate['wall_s'] / enhanced['wall_s'] if enhanced['wall_s'] > 0 else None
+            regret_ratio = _calc_regret(validate, enhanced)
+            compile_reduction = None
+            build_reduction = None
+            if validate['stats']['compiled'] > 0:
+                compile_reduction = 100.0 * (1.0 - enhanced['stats']['compiled'] / validate['stats']['compiled'])
+            if validate['stats']['programs_built'] > 0:
+                build_reduction = 100.0 * (1.0 - enhanced['stats']['programs_built'] / validate['stats']['programs_built'])
+            speedup = validate['wall_s'] / enhanced['wall_s'] if enhanced['wall_s'] > 0 else None
 
-        results.append({
+            trial_rows.append({
+                'seed': seed,
+                'validate': validate,
+                'enhanced': enhanced,
+                'speedup': speedup,
+                'build_reduction_pct': build_reduction,
+                'compile_reduction_pct': compile_reduction,
+                'regret_ratio': regret_ratio,
+            })
+
+        coverage_vals = [row['validate']['interval_coverage_pct'] for row in trial_rows]
+        hi_overruns = [row['validate']['max_hi_overrun_pct'] for row in trial_rows]
+        speedups = [row['speedup'] for row in trial_rows]
+        build_cuts = [row['build_reduction_pct'] for row in trial_rows]
+        compile_cuts = [row['compile_reduction_pct'] for row in trial_rows]
+        regrets = [row['regret_ratio'] for row in trial_rows]
+        kernels_validate = trial_rows[0]['validate'].get('kernel_count', '?') if trial_rows else '?'
+        kernels_enhanced = trial_rows[0]['enhanced'].get('kernel_count', '?') if trial_rows else '?'
+
+        workload_result = {
             'workload': workload_name,
-            'validate': validate,
-            'enhanced': enhanced,
-            'speedup': speedup,
-            'build_reduction_pct': build_reduction,
-            'compile_reduction_pct': compile_reduction,
-            'regret_ratio': regret_ratio,
-        })
+            'trials': trial_rows,
+            'coverage_median': _median(coverage_vals),
+            'coverage_min': min(v for v in coverage_vals if v is not None) if any(v is not None for v in coverage_vals) else None,
+            'speedup_median': _median(speedups),
+            'speedup_p90': _p90(speedups),
+            'build_reduction_median': _median(build_cuts),
+            'compile_reduction_median': _median(compile_cuts),
+            'regret_median': _median(regrets),
+            'regret_p90': _p90(regrets),
+            'hi_overrun_max': max(v for v in hi_overruns if v is not None) if any(v is not None for v in hi_overruns) else None,
+        }
+        results.append(workload_result)
 
-        print(f"  Validate coverage:    {validate['interval_coverage_pct']:.1f}%" if validate['interval_coverage_pct'] is not None else '  Validate coverage:    n/a')
-        print(f"  Validate hi misses:   {validate['hi_miss_count']} (max overrun {validate['max_hi_overrun_pct']:.1f}%)")
-        print(f"  Kernels:              {validate.get('kernel_count', '?')} (validate) / {enhanced.get('kernel_count', '?')} (enhanced)")
-        print(f"  Enhanced speedup:     {speedup:.2f}x" if speedup is not None else '  Enhanced speedup:     n/a')
-        print(f"  Build reduction:      {build_reduction:.1f}%" if build_reduction is not None else '  Build reduction:      n/a')
-        print(f"  Compile reduction:    {compile_reduction:.1f}%" if compile_reduction is not None else '  Compile reduction:    n/a')
-        print(f"  Oracle regret:        {regret_ratio:.3f}x" if regret_ratio is not None else '  Oracle regret:        n/a (opts mismatch across modes)')
+        print(f"  Repeats:              {repeats} (seed_base={seed_base})")
+        print(f"  Validate coverage:    {_format_num(workload_result['coverage_median'], '{:.1f}')}% med / {_format_num(workload_result['coverage_min'], '{:.1f}')}% min")
+        print(f"  Validate hi overrun:  {_format_num(workload_result['hi_overrun_max'], '{:.1f}')}% max")
+        print(f"  Kernels:              {kernels_validate} (validate) / {kernels_enhanced} (enhanced)")
+        print(f"  Enhanced speedup:     {_format_num(workload_result['speedup_median'], '{:.2f}')}x med / {_format_num(workload_result['speedup_p90'], '{:.2f}')}x p90")
+        print(f"  Build reduction:      {_format_num(workload_result['build_reduction_median'], '{:.1f}')}% median")
+        print(f"  Compile reduction:    {_format_num(workload_result['compile_reduction_median'], '{:.1f}')}% median")
+        print(f"  Oracle regret:        {_format_num(workload_result['regret_median'], '{:.3f}')}x med / {_format_num(workload_result['regret_p90'], '{:.3f}')}x p90")
 
-    coverages = [r['validate']['interval_coverage_pct'] for r in results if r['validate']['interval_coverage_pct'] is not None]
-    speedups = [r['speedup'] for r in results if r['speedup'] is not None]
-    build_cuts = [r['build_reduction_pct'] for r in results if r['build_reduction_pct'] is not None]
-    compile_cuts = [r['compile_reduction_pct'] for r in results if r['compile_reduction_pct'] is not None]
-    regrets = [r['regret_ratio'] for r in results if r['regret_ratio'] is not None]
+    coverages = [r['coverage_median'] for r in results if r['coverage_median'] is not None]
+    coverage_mins = [r['coverage_min'] for r in results if r['coverage_min'] is not None]
+    speedups = [r['speedup_median'] for r in results if r['speedup_median'] is not None]
+    build_cuts = [r['build_reduction_median'] for r in results if r['build_reduction_median'] is not None]
+    compile_cuts = [r['compile_reduction_median'] for r in results if r['compile_reduction_median'] is not None]
+    regrets = [r['regret_median'] for r in results if r['regret_median'] is not None]
 
     if results:
         print()
@@ -252,20 +319,24 @@ def main():
         print('SUITE SUMMARY')
         print('=' * 72)
         if coverages:
-            print(f"  Coverage avg/min:     {sum(coverages)/len(coverages):.1f}% / {min(coverages):.1f}%")
+            print(f"  Coverage med-avg/min: {_mean(coverages):.1f}% / {min(coverage_mins):.1f}%")
         if speedups:
-            print(f"  Speedup avg:          {sum(speedups)/len(speedups):.2f}x")
+            print(f"  Speedup med-avg:      {_mean(speedups):.2f}x")
         if build_cuts:
-            print(f"  Build cut avg:        {sum(build_cuts)/len(build_cuts):.1f}%")
+            print(f"  Build cut med-avg:    {_mean(build_cuts):.1f}%")
         if compile_cuts:
-            print(f"  Compile cut avg:      {sum(compile_cuts)/len(compile_cuts):.1f}%")
+            print(f"  Compile cut med-avg:  {_mean(compile_cuts):.1f}%")
         if regrets:
-            sorted_regrets = sorted(regrets)
-            print(f"  Regret median/p90:    {sorted_regrets[len(sorted_regrets)//2]:.3f}x / {sorted_regrets[min(len(sorted_regrets)-1, int(0.9*(len(sorted_regrets)-1)))]:.3f}x")
+            print(f"  Regret med/p90:       {_median(regrets):.3f}x / {_p90(regrets):.3f}x")
 
 
 if __name__ == '__main__':
     if len(sys.argv) >= 4 and sys.argv[1] == '--single':
-        _run_single(sys.argv[2], sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 8)
+        _run_single(
+            sys.argv[2],
+            sys.argv[3],
+            int(sys.argv[4]) if len(sys.argv) > 4 else 8,
+            int(sys.argv[5]) if len(sys.argv) > 5 else 0,
+        )
     else:
         main()

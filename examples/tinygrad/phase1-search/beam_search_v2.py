@@ -58,6 +58,13 @@ class EnhancedBeamCost:
             self.max_compiled,
             int(os.getenv('BEAM_V2_MAX_PREPARED', str(self.max_compiled))),
         )
+        # If the candidate set already fits inside the compiled shortlist, use
+        # full timing/pruning bypass. Approximating tiny pools or near-tiny
+        # pools saves little but can perturb the beam trajectory a lot.
+        self.full_enumeration_below = max(
+            1,
+            int(os.getenv('BEAM_V2_FULL_ENUMERATION_BELOW', str(self.max_compiled))),
+        )
 
         # Try GBDT ranker first (higher accuracy), fall back to linear
         if GBDT_MODEL_PATH.exists():
@@ -86,6 +93,7 @@ class EnhancedBeamCost:
             'compile_skipped': 0,
             'predicted': 0,
             'timed': 0,
+            'full_enum_iters': 0,
             'build_time_s': 0.0,
             'compile_time_s': 0.0,
             'rank_time_s': 0.0,
@@ -258,6 +266,8 @@ class EnhancedBeamCost:
     def _maybe_prune(self, entries: list[dict]) -> tuple[list[dict], list[dict]]:
         if self.mode == 'validate' or not self.enable_abstract_prune or len(entries) <= 1:
             return entries, []
+        if len(entries) <= self.full_enumeration_below:
+            return entries, []
 
         best_hi = min(entry['interval_hi'] for entry in entries)
         kept, pruned = [], []
@@ -272,6 +282,9 @@ class EnhancedBeamCost:
         if self.mode in {'validate', 'abstract_only'}:
             return len(ranked_entries)
         if self.ranker is None or not self.ranker.trained:
+            return len(ranked_entries)
+        if len(ranked_entries) <= self.full_enumeration_below:
+            self._stats['full_enum_iters'] += 1
             return len(ranked_entries)
         return min(self.top_k, len(ranked_entries))
 
@@ -641,6 +654,7 @@ class EnhancedBeamCost:
         print(f"  Compile skipped:      {stats['compile_skipped']}")
         print(f"  Predicted (skipped):  {stats['predicted']}")
         print(f"  Timed on GPU:         {stats['timed']}")
+        print(f"  Full-enum iters:      {stats['full_enum_iters']}")
         print(f"  Build time:           {stats['build_time_s']:.3f}s")
         print(f"  Compile time:         {stats['compile_time_s']:.3f}s")
         print(f"  Rank time:            {stats['rank_time_s']:.3f}s")

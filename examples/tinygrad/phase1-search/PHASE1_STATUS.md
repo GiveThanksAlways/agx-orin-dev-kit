@@ -1,8 +1,8 @@
 # Phase 1: Enhanced Beam Search — Status
 
-**Date**: 2026-07-16 (updated, revalidated 2026-04-01)  
+**Date**: 2026-07-16 (updated, revalidated 2026-04-02)  
 **Hardware**: Orin AGX 64GB, SM 8.7, 16 SMs, JetPack 6.2, CUDA 12.6  
-**Status**: ★★★ STRONG OFFLINE, MIXED LIVE — LambdaMART ranker (ρ=0.779) remains strong offline, but live end-to-end speedup is still limited by compile cost and the abstract interval tail remains below the 95% target on a fresh exhaustive smoke test
+**Status**: ★★★ STRONG OFFLINE, STRONG LIVE QUALITY, MIXED LIVE SPEED — LambdaMART ranker (ρ=0.779) remains strong offline, the live interval/regret story is now strong on the refreshed seeded suite, but end-to-end speedup is still workload-dependent because beam-path perturbations can erase build-time savings
 
 ## Environment Setup
 
@@ -135,14 +135,18 @@ Pipeline:
 
 ## Post-Review Notes
 
-The Phase 1 code was re-audited and tightened on 2026-04-01.
+The Phase 1 code was re-audited and tightened through 2026-04-02.
 
 - Kernel resource extraction now uses tinygrad's real NV metadata (`regs_usage`, `shmem_usage`) instead of weak `32 regs / 0 smem` fallbacks.
 - Occupancy and working-set estimation were tightened in both Phase 0 and the abstract interval model.
 - `beam_search_v2.py` validate mode now truly times every compiled candidate; it no longer abstract-prunes during validation.
 - `compare_modes.py` now runs validate and enhanced modes in fresh subprocesses so the comparison is not invalidated by warmed tinygrad caches.
-- Fresh live smoke test on 128×128 fp16 GEMM: validate mode timed 158 candidates in 18.30s, enhanced mode timed 97 and skipped/pruned 39 for a 1.08x end-to-end speedup. This confirms the current bottleneck is no longer just GPU timing; compile cost still dominates the wall clock.
-- Fresh exhaustive validate smoke test measured 93.0% interval coverage on that workload, below the 95% target. The abstract model is useful, but not yet robust enough to claim the target is fully closed in live use.
+- `live_regret_benchmark.py` now measures regret per kernel, not across a mixed multi-kernel record set, fixing the earlier impossible `<1.0x` conv regret bug.
+- `live_regret_benchmark.py` now supports fixed seeds and repeated paired trials. Single-run speedups are still noisy, so medians matter more than individual wins.
+- `beam_search_v2.py` now uses a more conservative small-pool policy: if a candidate set already fits in the compiled shortlist, it bypasses abstract pruning and times the whole shortlist. This reduced avoidable beam-path perturbation on simpler kernels.
+- Fresh seeded live suite (`--repeats 1 --seed-base 7`) measured **99.5% avg / 98.8% min** interval coverage across the 6 representative workloads, with **1.003x median regret / 1.005x p90** and **1.17x average end-to-end speedup**. This is a much better live-quality result than the earlier stale smoke-test snapshot.
+- Repeated 3-seed live benchmark on 128×128 fp16 GEMM measured **98.4% median coverage**, **1.06x median speedup**, **23.9% median build reduction**, and **1.009x median regret**. This is strong but modest, and it is a better statement of the current live wall-clock situation than a single best-case run.
+- The remaining problem is now mostly not schedule quality. It is that `get_program` / program construction still dominates wall time, so even near-oracle schedule choice does not always translate into large end-to-end wins.
 
 ## File Layout
 

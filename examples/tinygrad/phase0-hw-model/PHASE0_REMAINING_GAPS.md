@@ -1,8 +1,8 @@
 # Phase 0 Remaining Gaps — What Needs to Be Done
 
-**Date**: 2026-03-30 (audited, revalidated 2026-04-01)  
+**Date**: 2026-03-30 (audited, revalidated 2026-04-02)  
 **Hardware**: Orin AGX 64GB, SM 8.7, 16 SMs, JetPack 6.2, CUDA 12.6  
-**Status**: ★★★ FOUNDATION SOLID, NOT COMPLETE — Phase 0 is materially better after audit, but the current live validation still shows interval coverage below target and enough heuristic structure remains that later phases should treat Phase 0 as strong scaffolding, not finished science.
+**Status**: ★★★ FOUNDATION SOLID, NOT COMPLETE — Phase 0 is materially better after audit, and the latest live seeded suite now clears the empirical 95% coverage target, but enough heuristic structure remains that later phases should still treat Phase 0 as strong scaffolding, not finished science.
 
 ## Environment Setup
 
@@ -33,10 +33,12 @@ sets PYTHONPATH to include `external/tinygrad/`.
 ## Phase 0 Conclusion
 
 Phase 0 is **not done** in the strict sense. It is now a useful hardware-aware
-baseline and feature pipeline, but the current live exhaustive smoke test still
-measures only **93.0%** abstract-interval coverage on a representative GEMM
-search, below the ≥95% target. The ECM and interval models are good enough to
-bootstrap Phase 1, but they still contain heuristic assumptions around working
+baseline and feature pipeline. The earlier **93.0%** live GEMM coverage miss is
+no longer representative after the later lower-bound and small-grid fixes; the
+latest Phase 1 seeded live suite measured **98.8% minimum** interval coverage
+across the representative workloads that were rerun. That closes the immediate
+empirical-coverage gap, but it does **not** mean the model is finished science.
+The ECM and interval models still contain heuristic assumptions around working
 set shape, read/write split, and latency penalties that need continued
 tightening.
 
@@ -48,7 +50,7 @@ What Phase 0 now provides reliably:
 
 What Phase 0 still does not provide:
 
-- A live interval model that consistently clears the 95% empirical coverage target.
+- A live interval model with strong causal justification instead of empirical calibration.
 - A sufficiently data-driven read/write decomposition.
 - A cost model precise enough to remove the need for benchmarking in live beam search.
 
