@@ -85,18 +85,27 @@ class ScheduleFingerprint:
     """Compact identity for a scheduler state. Two schedulers with the same
     fingerprint will produce the same compiled kernel.
 
-    CRITICAL: only includes (full_shape, axis_types) — NOT applied_opts.
-    Different action orderings (e.g., [UPCAST, LOCAL] vs [LOCAL, UPCAST])
-    can produce identical final states. The fingerprint captures the
-    DESTINATION, not the PATH, enabling e-graph merges."""
+    Includes (full_shape, axis_types, reduce_signature).
+
+    reduce_signature = (n_GROUP, n_GROUPTOP): GROUP and GROUPTOP are
+    semantically different operations that can produce identical
+    (shape, axis_types) but vastly different kernels (10× runtime gap).
+    Counting them prevents false merges. All other opt types (LOCAL,
+    UPCAST, UNROLL, TC) produce the same kernel when the final
+    shape/types match, so they're NOT included — keeping full
+    commutative-order merge ability for GEMM and eltwise paths."""
     full_shape: tuple
     axis_types: tuple
+    reduce_signature: tuple  # (n_GROUP, n_GROUPTOP)
 
     @staticmethod
     def from_scheduler(s) -> 'ScheduleFingerprint':
+        n_group = sum(1 for o in s.applied_opts if o.op.name == 'GROUP')
+        n_grouptop = sum(1 for o in s.applied_opts if o.op.name == 'GROUPTOP')
         return ScheduleFingerprint(
             full_shape=tuple(s.full_shape),
             axis_types=tuple(s.axis_types),
+            reduce_signature=(n_group, n_grouptop),
         )
 
 
@@ -595,26 +604,41 @@ class EGraphScheduleSearch:
         seen_fps = set()
         unique = []
 
-        # Phase 1: Depth-stratified sampling — take top-2 per depth level
-        from collections import defaultdict
+        # Phase 1: Depth-stratified extraction with strategy diversity at each depth.
+        # Within each depth bucket, pick up to per_depth candidates with max 2 per
+        # strategy (opt-type multiset). This ensures GROUP vs GROUPTOP variants
+        # both get compiled, while leaving budget for deep TC/GEMM candidates.
+        from collections import defaultdict, Counter
         depth_buckets = defaultdict(list)
         for score, node in scored:
             if node.fingerprint not in seen_fps:
                 depth_buckets[node.depth].append((score, node))
 
-        per_depth = max(3, top_k // 5)
+        per_depth = max(4, top_k // max(1, len(depth_buckets)))
         for depth in sorted(depth_buckets.keys()):
-            for _, node in depth_buckets[depth][:per_depth]:
-                if node.fingerprint not in seen_fps:
-                    seen_fps.add(node.fingerprint)
-                    unique.append(node)
+            strategies_this_depth: dict[frozenset, int] = {}
+            added_this_depth = 0
+            for _, node in depth_buckets[depth]:
+                if added_this_depth >= per_depth:
+                    break
+                if node.fingerprint in seen_fps:
+                    continue
+                # Strategy = multiset of opt type names
+                opt_counts = Counter(o.op.name for o in node.scheduler.applied_opts)
+                strategy = frozenset(opt_counts.items())
+                strat_count = strategies_this_depth.get(strategy, 0)
+                if strat_count >= max(3, per_depth // 2):
+                    continue
+                strategies_this_depth[strategy] = strat_count + 1
+                seen_fps.add(node.fingerprint)
+                unique.append(node)
+                added_this_depth += 1
                 if len(unique) >= top_k:
                     break
             if len(unique) >= top_k:
                 break
 
         # Phase 2: Fill remaining from overall best (with strategy diversity)
-        from collections import Counter
         seen_strategies: dict[frozenset, int] = {}
         max_per_strategy = max(4, top_k // 2)
 
@@ -703,6 +727,7 @@ class EGraphScheduleSearch:
         timed_results = []
         seen_libs = set()
         compile_failures = 0
+        consecutive_failures = 0  # abort early on GPU hang cascade
 
         for ci, node in enumerate(candidates):
             try:
@@ -739,6 +764,7 @@ class EGraphScheduleSearch:
                 timed_results.append((node.scheduler, best_time))
                 node.timed = best_time
                 self.stats['candidates_timed'] += 1
+                consecutive_failures = 0  # reset on success
 
                 if self.verbose:
                     from tinygrad.helpers import time_to_str
@@ -747,10 +773,13 @@ class EGraphScheduleSearch:
 
             except Exception as e:
                 compile_failures += 1
+                consecutive_failures += 1
                 if self.verbose:
-                    import traceback
                     print(f"    EXCEPTION: {type(e).__name__}: {e}")
-                    traceback.print_exc()
+                if consecutive_failures >= 3:
+                    if self.verbose:
+                        print(f"  [egraph] Aborting: {consecutive_failures} consecutive failures (GPU hang?)")
+                    break
                 continue
 
         self.stats['wall_time_compile'] = time.perf_counter() - st_compile

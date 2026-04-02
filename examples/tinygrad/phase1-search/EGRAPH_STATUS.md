@@ -3,23 +3,23 @@
 **Date**: 2026-07-17 (updated)  
 **Hardware**: Orin AGX 64GB, SM 8.7, 16 SMs, JetPack 6.2, CUDA 12.6  
 **Branch**: `phase1-beam-search-hardening`  
-**Status**: ★★★ BEATS BEAM on eltwise (1.63x faster), competitive on GEMM (1.5x gap), reduce (2.7x gap) needs work
+**Status**: ★★★★ BEATS BEAM on eltwise (1.58x faster), MATCHES beam on reduce, competitive on GEMM (1.5x gap)
 
 ## Architecture
 
 E-graph equality saturation over tinygrad's schedule action space (OptOps: TC, LOCAL, UPCAST, UNROLL, GROUP, etc.).
 
-**Key insight #1**: Beam search is order-dependent. Applying `UPCAST@0:4` before `LOCAL@1:8` may reach a different (worse) optimum than the reverse. An e-graph explores all orderings simultaneously by merging states with the same `(full_shape, axis_types)` fingerprint.
+**Key insight #1**: Beam search is order-dependent. Applying `UPCAST@0:4` before `LOCAL@1:8` may reach a different (worse) optimum than the reverse. An e-graph explores all orderings simultaneously by merging states with the same `(full_shape, axis_types, reduce_signature)` fingerprint.
 
 **Key insight #2 (NEW)**: Opt application order matters MORE than expected in tinygrad. `LOCAL@1:16 → LOCAL@0:32` produces a genuinely DIFFERENT kernel than `LOCAL@0:32 → LOCAL@1:16` (different shapes, 3.5-10x perf difference). BFS-first saturation ensures all first-opt orderings are explored.
 
 ### Components
 
 1. **UnionFind** — path-compressed union-find for equivalence classes
-2. **ScheduleFingerprint** — `(full_shape, axis_types)` tuple for dedup
+2. **ScheduleFingerprint** — `(full_shape, axis_types, reduce_signature)` tuple for dedup; reduce_signature=(n_GROUP, n_GROUPTOP) prevents false merges
 3. **ENode** — stores Scheduler object, depth, heuristic cost, children
 4. **ScheduleEGraph** — fingerprint-based node dedup, frontier tracking
-5. **EGraphScheduleSearch** — BFS-first saturation (depths 0-1) + A\*-like priority expansion (depth 2+) + depth-stratified extraction + sequential compile/time
+5. **EGraphScheduleSearch** — BFS-first saturation (depths 0-1) + A\*-like priority expansion (depth 2+) + strategy-diverse depth-stratified extraction + GPU hang cascade detection + sequential compile/time
 
 ### Heuristic v5 (current)
 
@@ -64,14 +64,17 @@ Root Scheduler → BFS (depths 0-1) → A* Saturation (depth 2+) → Depth-Strat
 
 **E-graph 1.63x FASTER than beam, in 2.5x less search time.** The BFS-first saturation explores the `LOCAL@1:16-first` path that produces a fundamentally different (and better) kernel than beam's `LOCAL@1:16-first-then-LOCAL@0:32` path.
 
-### Reduce 1024×1024 (sum axis=1)
+### Reduce 1024×1024 (sum axis=1) ★ NEW: MATCHES BEAM
 
-| Metric | Beam (BEAM=8) | E-Graph (500 nodes) |
+| Metric | Beam (BEAM=8) | E-Graph (1000 nodes) |
 |--------|:---:|:---:|
-| Best runtime | 345 µs | 938 µs |
-| Search time | 5.5s | 6.3s |
+| Best runtime | 346 µs | **345 µs** |
+| Search time | 5.3s | 20.0s |
+| Compile failures | 0 | 0 |
 
-E-graph 2.7x behind. Finds GROUP/GROUPTOP paths but not the beam's specific GROUP@0:16 ordering. Needs more extraction budget.
+**E-graph MATCHES beam at 345µs** (was 938µs / 2.7x gap). Fixed by:
+1. Fingerprint `reduce_signature` prevents GROUP/GROUPTOP false merges
+2. Strategy-diverse extraction ensures GROUP@0:16 not displaced by GROUPTOP@0:16
 
 ## Bugs Found & Fixed
 
@@ -83,6 +86,8 @@ E-graph 2.7x behind. Finds GROUP/GROUPTOP paths but not the beam's specific GROU
 6. **Opt ordering blindness (NEW)**: E-graph merged `LOCAL@0:32+LOCAL@1:16` and `LOCAL@1:16+LOCAL@0:32` via fingerprint, but tinygrad produces genuinely DIFFERENT kernels for different opt orderings (3.5-10x perf difference). Fix: BFS-first saturation ensures all orderings explored at depth 0-1.
 7. **Eltwise priority starvation (NEW)**: UPCAST bonus (-1500) at depth 2 starved LOCAL-breadth exploration. `LOCAL@1:16` at depth 1 was never expanded. Fix: conditional UPCAST bonus (only full when multi-axis LOCAL or TC), BFS guarantees for depths 0-1.
 8. **Extraction depth bias (NEW)**: Per-element upcast scaling and depth bonus accidentally ranked deep-but-bad candidates above shallow-but-good ones. Fix: categorical-only heuristic (v5), depth-stratified extraction.
+9. **GROUP/GROUPTOP false merge (NEW)**: GROUP and GROUPTOP produce identical `(full_shape, axis_types)` but radically different kernels (GROUP@0:16+LOCAL → 345µs vs GROUPTOP@0:16+LOCAL → 3533µs = 10x gap!). Fix: fingerprint includes `reduce_signature=(n_GROUP, n_GROUPTOP)`. Targeted to reduce-axis ops only — GEMM/eltwise merge rate unchanged.
+10. **Extraction strategy homogeneity (NEW)**: Depth-stratified extraction took top-N by heuristic per depth, but tied-score candidates caused GROUP variants to be displaced by GROUPTOP (insertion order). Fix: per-depth strategy diversity with frozenset(Counter(opt_names).items()) key.
 
 ## Validated Findings
 
@@ -108,9 +113,9 @@ The merge rate increases with node count, confirming that the action space has s
 ## Next Steps
 
 ### Phase 1A (continue)
-- [x] Tune heuristic for non-GEMM workloads (eltwise DONE: 1.63x faster than beam)
-- [ ] Close reduce gap (GROUP vs GROUPTOP extraction diversity)
-- [ ] Test conv2d workload
+- [x] Tune heuristic for non-GEMM workloads (eltwise DONE: 1.58x faster than beam)
+- [x] Close reduce gap (DONE: matches beam at 345µs)
+- [ ] Test conv2d workload (GPU timeout issues in both beam and e-graph — cascading GPU hang)
 - [ ] Wire `abstract_cost.py` intervals into saturation pruning
 - [ ] Test e-graph + beam hybrid: use e-graph to discover diverse starting points, beam to refine
 
