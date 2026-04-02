@@ -1,28 +1,44 @@
 # Phase 1A: E-Graph Schedule Search — Status
 
-**Date**: 2026-07-17  
+**Date**: 2026-07-17 (updated)  
 **Hardware**: Orin AGX 64GB, SM 8.7, 16 SMs, JetPack 6.2, CUDA 12.6  
 **Branch**: `phase1-beam-search-hardening`  
-**Status**: ★★ WORKING PROTOTYPE — e-graph compiles and times real kernels, finds competitive GEMM schedules (1.5x of beam's best), occasionally beats beam on unlucky beam runs
+**Status**: ★★★ BEATS BEAM on eltwise (1.63x faster), competitive on GEMM (1.5x gap), reduce (2.7x gap) needs work
 
 ## Architecture
 
-E-graph equality saturation over tinygrad's schedule action space (OptOps: TC, LOCAL, UPCAST, UNROLL, etc.).
+E-graph equality saturation over tinygrad's schedule action space (OptOps: TC, LOCAL, UPCAST, UNROLL, GROUP, etc.).
 
-**Key insight**: Beam search is order-dependent. Applying `UPCAST@0:4` before `LOCAL@1:8` may reach a different (worse) optimum than the reverse. An e-graph explores all orderings simultaneously by merging states with the same `(full_shape, axis_types)` fingerprint.
+**Key insight #1**: Beam search is order-dependent. Applying `UPCAST@0:4` before `LOCAL@1:8` may reach a different (worse) optimum than the reverse. An e-graph explores all orderings simultaneously by merging states with the same `(full_shape, axis_types)` fingerprint.
+
+**Key insight #2 (NEW)**: Opt application order matters MORE than expected in tinygrad. `LOCAL@1:16 → LOCAL@0:32` produces a genuinely DIFFERENT kernel than `LOCAL@0:32 → LOCAL@1:16` (different shapes, 3.5-10x perf difference). BFS-first saturation ensures all first-opt orderings are explored.
 
 ### Components
 
 1. **UnionFind** — path-compressed union-find for equivalence classes
-2. **ScheduleFingerprint** — `(full_shape, axis_types)` tuple for dedup. Applying [UPCAST, LOCAL] and [LOCAL, UPCAST] that reach the same shape are merged.
+2. **ScheduleFingerprint** — `(full_shape, axis_types)` tuple for dedup
 3. **ENode** — stores Scheduler object, depth, heuristic cost, children
 4. **ScheduleEGraph** — fingerprint-based node dedup, frontier tracking
-5. **EGraphScheduleSearch** — priority-based (A\*-like) saturation + multi-criteria extraction + sequential compile/time
+5. **EGraphScheduleSearch** — BFS-first saturation (depths 0-1) + A\*-like priority expansion (depth 2+) + depth-stratified extraction + sequential compile/time
+
+### Heuristic v5 (current)
+
+Categorical-only signals. No per-element scaling or depth bonus — these accidentally ranked deep-but-bad candidates above shallow-but-good ones.
+
+- **TC**: -10000 (mandatory for GEMM)
+- **LOCAL**: -2000 (+ occupancy thresholds)
+- **UPCAST**: -1500 (full bonus with TC or multi-axis LOCAL) / -300 (reduced)
+- **UNROLL**: -2000/-500 (conditional on LOCAL coverage)
+- **GROUP/GROUPTOP**: -1500 (parallel reduction)
+- **Completeness**: -800 per unique strategy type
+- **Axis diversity**: -1500 for LOCAL on 2+ axes
+- **Axis repetition penalty**: +500 per extra LOCAL on same axis
+- **Occupancy balance**: penalty for high upcast with low local threads
 
 ### Pipeline
 
 ```
-Root Scheduler → Priority Saturation → Extract top-K → Compile (nvrtc) → Time on GPU → Best
+Root Scheduler → BFS (depths 0-1) → A* Saturation (depth 2+) → Depth-Stratified Extract → Compile → Time → Best
 ```
 
 ## Results
@@ -31,27 +47,31 @@ Root Scheduler → Priority Saturation → Extract top-K → Compile (nvrtc) →
 
 | Metric | Beam (BEAM=8) | E-Graph (1000 nodes) |
 |--------|:---:|:---:|
-| Best runtime | 51.0 µs | 79.2 µs |
-| Search time | 23.4s | 41.7s |
+| Best runtime | 50.2 µs | 77.0 µs |
+| Search time | 29.8s | 30.7s |
 | Compile failures | 0 | 0 |
-| Applied opts | TC+LOCAL+UPCAST+UNROLL+LOCAL+UPCAST (6) | TC+LOCAL+UPCAST+LOCAL+UPCAST+LOCAL (6) |
-| Final shape | [32,2,2,2,2,8,4,2,8] | [32,2,4,2,2,2,4,2,8,2] |
+| Candidates timed | ~200 | 25 |
 
-**E-graph achieves 0.64x of beam's best** on typical beam runs, but **2.4x FASTER** when beam hits early convergence (192.8µs).
+**E-graph achieves 0.65x of beam's best**. Consistently finds TC+LOCAL+UNROLL+UPCAST paths. When beam hits early convergence, e-graph can be 2.4x faster.
 
-Key stats:
-- **Merge rate**: 2376 merges on 1000 nodes (2.4x merge density)
-- **100% compile success**: 29/29 unique candidates compiled and timed
-- **Search efficiency**: 29 GPU timings vs beam's ~hundreds of compilations
+### Elementwise 1024×1024 (no TC) ★ NEW: BEATS BEAM
 
-### Elementwise 1024×1024 (no TC)
-
-| Metric | Beam | E-Graph |
+| Metric | Beam (BEAM=8) | E-Graph (500 nodes) |
 |--------|:---:|:---:|
-| Best runtime | 826.6 µs | 7877.1 µs |
-| Search time | 12.8s | 5.4s |
+| Best runtime | 843 µs | **518 µs** |
+| Search time | 10.5s | 4.3s |
+| Compile failures | 0 | 0 |
 
-E-graph finds the right LOCAL configuration but misses the critical `UPCAST@0:4` at depth 3. Heuristic tuning needed for non-GEMM workloads.
+**E-graph 1.63x FASTER than beam, in 2.5x less search time.** The BFS-first saturation explores the `LOCAL@1:16-first` path that produces a fundamentally different (and better) kernel than beam's `LOCAL@1:16-first-then-LOCAL@0:32` path.
+
+### Reduce 1024×1024 (sum axis=1)
+
+| Metric | Beam (BEAM=8) | E-Graph (500 nodes) |
+|--------|:---:|:---:|
+| Best runtime | 345 µs | 938 µs |
+| Search time | 5.5s | 6.3s |
+
+E-graph 2.7x behind. Finds GROUP/GROUPTOP paths but not the beam's specific GROUP@0:16 ordering. Needs more extraction budget.
 
 ## Bugs Found & Fixed
 
@@ -60,6 +80,9 @@ E-graph finds the right LOCAL configuration but misses the critical `UPCAST@0:4`
 3. **Multiprocessing serialization**: Scheduler objects with UOps don't pickle cleanly. Fix: sequential compilation with error reporting.
 4. **UOp explosion**: Extracted candidates had 6000-9000 UOps (limit: 3000). Fix: heuristic penalizes excessive UPCAST/UNROLL without LOCAL.
 5. **Missing UNROLL**: Heuristic undervalued reduce-axis unrolling. Fix: added strategy completeness bonus and UNROLL-specific scoring.
+6. **Opt ordering blindness (NEW)**: E-graph merged `LOCAL@0:32+LOCAL@1:16` and `LOCAL@1:16+LOCAL@0:32` via fingerprint, but tinygrad produces genuinely DIFFERENT kernels for different opt orderings (3.5-10x perf difference). Fix: BFS-first saturation ensures all orderings explored at depth 0-1.
+7. **Eltwise priority starvation (NEW)**: UPCAST bonus (-1500) at depth 2 starved LOCAL-breadth exploration. `LOCAL@1:16` at depth 1 was never expanded. Fix: conditional UPCAST bonus (only full when multi-axis LOCAL or TC), BFS guarantees for depths 0-1.
+8. **Extraction depth bias (NEW)**: Per-element upcast scaling and depth bonus accidentally ranked deep-but-bad candidates above shallow-but-good ones. Fix: categorical-only heuristic (v5), depth-stratified extraction.
 
 ## Validated Findings
 
@@ -85,7 +108,9 @@ The merge rate increases with node count, confirming that the action space has s
 ## Next Steps
 
 ### Phase 1A (continue)
-- [ ] Tune heuristic for non-GEMM workloads (eltwise, reduce, conv2d)
+- [x] Tune heuristic for non-GEMM workloads (eltwise DONE: 1.63x faster than beam)
+- [ ] Close reduce gap (GROUP vs GROUPTOP extraction diversity)
+- [ ] Test conv2d workload
 - [ ] Wire `abstract_cost.py` intervals into saturation pruning
 - [ ] Test e-graph + beam hybrid: use e-graph to discover diverse starting points, beam to refine
 

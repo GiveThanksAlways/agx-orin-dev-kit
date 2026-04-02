@@ -298,36 +298,43 @@ class EGraphScheduleSearch:
     def _heuristic_cost(self, scheduler) -> float:
         """Fast heuristic cost estimate for priority queue ordering.
 
-        Optimal GEMM schedules use TC + LOCAL + UPCAST + UNROLL in combination.
-        Each alone is insufficient. The heuristic values *completeness* of the
-        optimization strategy, not just individual opt types.
+        v5: categorical-only signals. Removed per-element upcast/unroll scaling
+        and per-opt depth bonus — these accidentally rank deep-but-bad candidates
+        above shallow-but-good ones (e.g., 8× upcast on wrong axis > 4× on right
+        axis). Only categorical features (has_tc, has_local, multi-axis, etc.)
+        drive the heuristic. This makes extraction depth-neutral.
 
-        Beam's winning pattern for 128x128 GEMM:
-          TC → LOCAL → UPCAST → UNROLL(reduce) → LOCAL → UPCAST = 51µs
+        UPCAST/UNROLL bonuses conditional on LOCAL coverage (2+ axes) or TC.
         """
         from tinygrad.uop.ops import AxisType
+        from collections import Counter
         shape = list(scheduler.full_shape)
         types = list(scheduler.axis_types)
 
-        # Count opt types applied
+        # Count opt types and per-axis distribution
         opt_names = [o.op.name for o in scheduler.applied_opts]
         has_tc = 'TC' in opt_names
         has_local = 'LOCAL' in opt_names
         has_upcast = 'UPCAST' in opt_names
         has_unroll = 'UNROLL' in opt_names
         has_thread = 'THREAD' in opt_names
+        has_group = any(n in ('GROUP', 'GROUPTOP') for n in opt_names)
+
+        local_axes = set(o.axis for o in scheduler.applied_opts if o.op.name == 'LOCAL')
+        multi_axis_local = len(local_axes) >= 2
+
+        # Per-axis repetition counts
+        local_axis_counts = Counter(o.axis for o in scheduler.applied_opts if o.op.name == 'LOCAL')
+        upcast_axis_counts = Counter(o.axis for o in scheduler.applied_opts if o.op.name == 'UPCAST')
 
         total_local = 1
         total_upcast = 1
-        total_unroll = 1
 
         for s, t in zip(shape, types):
             if t in (AxisType.LOCAL, AxisType.WARP):
                 total_local *= s
             elif t == AxisType.UPCAST:
                 total_upcast *= s
-            elif t == AxisType.UNROLL:
-                total_unroll *= s
 
         cost = 0.0
 
@@ -343,37 +350,57 @@ class EGraphScheduleSearch:
             if total_local >= 128:
                 cost -= 300.0
 
-        # ── UPCAST: vectorization (moderation is key) ──
+        # ── UPCAST: conditional on LOCAL coverage ──
         if has_upcast:
-            cost -= 1500.0
-        if total_upcast <= 32:
-            cost -= min(total_upcast, 16) * 20.0
-        else:
+            if has_tc or multi_axis_local:
+                cost -= 1500.0
+            else:
+                cost -= 300.0
+        # Hard penalty for extreme upcast without enough threads
+        if total_upcast > 32:
             cost += (total_upcast - 32) * 100.0
 
-        # ── UNROLL: reduce loop unrolling is critical for perf ──
+        # ── UNROLL: conditional on LOCAL coverage ──
         if has_unroll:
-            cost -= 2000.0
-        if total_unroll > 1 and total_unroll <= 32:
-            cost -= total_unroll * 30.0
+            if has_tc or multi_axis_local:
+                cost -= 2000.0
+            else:
+                cost -= 500.0
 
-        # ── Completeness bonus: having LOCAL + UPCAST + UNROLL ──
-        strategy_types = sum([has_local or has_thread, has_upcast, has_unroll])
+        # ── GROUP/GROUPTOP: parallel reduction restructuring ──
+        if has_group:
+            cost -= 1500.0
+
+        # ── Completeness bonus: having LOCAL + UPCAST + UNROLL + GROUP ──
+        strategy_types = sum([has_local or has_thread, has_upcast, has_unroll, has_group])
         cost -= strategy_types * 800.0
 
-        # ── Axis diversity: spreading LOCAL across axes ──
-        local_axes = set(o.axis for o in scheduler.applied_opts if o.op.name == 'LOCAL')
-        if len(local_axes) >= 2:
-            cost -= 500.0
+        # ── Axis diversity: strongly reward LOCAL across axes ──
+        if multi_axis_local:
+            cost -= 1500.0
+
+        # ── Axis repetition penalty: discourage stacking on one axis ──
+        for axis, count in local_axis_counts.items():
+            if count > 1:
+                cost += (count - 1) * 500.0
+        for axis, count in upcast_axis_counts.items():
+            if count > 1:
+                cost += (count - 1) * 300.0
+
+        # ── Occupancy balance: high upcast needs proportional local threads ──
+        if total_upcast > 8 and total_local < 256 and not has_tc:
+            cost += (total_upcast - 8) * 50.0
 
         # ── Penalize UOp explosion risk ──
         if not has_local and not has_thread:
-            est_work = total_upcast * total_unroll
+            est_work = total_upcast
             if est_work > 64:
                 cost += est_work * 10.0
 
-        # ── Depth bonus ──
-        cost -= len(scheduler.applied_opts) * 20.0
+        # ── Tiebreaker: prefer higher local parallelism ──
+        # Tiny bonus (max ~5 points) to break ties when categorical features
+        # match. E.g., LOCAL@1:16 (512 threads) vs LOCAL@1:4 (128 threads).
+        cost -= total_local * 0.01
 
         return cost
 
@@ -397,17 +424,81 @@ class EGraphScheduleSearch:
         # Priority queue: (heuristic_cost, node_id)
         pq: list[tuple[float, int]] = []
 
-        # Initialize with frontier
-        for nid in egraph.pop_frontier():
-            node = egraph.nodes[nid]
-            h = self._heuristic_cost(node.scheduler)
-            node.cost_lo = h
-            heapq.heappush(pq, (h, nid))
-
         total_new = 0
         total_merged = 0
         total_pruned = 0
 
+        # ── Phase 0: BFS for depths 0-1 ──────────────────────────────────
+        # Opt application order matters in tinygrad — LOCAL@1:16 then
+        # LOCAL@0:32 produces a DIFFERENT kernel than LOCAL@0:32 then
+        # LOCAL@1:16 (different shapes, different axis orderings, 10x perf
+        # difference). Force-expanding all depth-0 and depth-1 nodes
+        # ensures all first-opt orderings are explored before the priority
+        # queue narrows focus.
+        frontier = egraph.pop_frontier()
+        depth1_nodes = []
+
+        for nid in frontier:
+            node = egraph.nodes[nid]
+            round_num += 1
+            try:
+                actions = get_actions_fn(node.scheduler)
+            except Exception:
+                continue
+            for action_key, child_scheduler in actions.items():
+                if action_key == 0:
+                    continue
+                self.stats['actions_tried'] += 1
+                child_fp = ScheduleFingerprint.from_scheduler(child_scheduler)
+                is_new = child_fp not in egraph.fingerprint_to_id
+                child_id = egraph.add(child_scheduler, depth=node.depth + 1)
+                if is_new:
+                    total_new += 1
+                    self.stats['actions_valid'] += 1
+                    depth1_nodes.append(child_id)
+                else:
+                    total_merged += 1
+                    self.stats['nodes_merged'] += 1
+                node.children[action_key] = child_id
+
+        # Expand all depth-1 nodes (BFS)
+        for d1_nid in depth1_nodes:
+            d1_node = egraph.nodes.get(d1_nid)
+            if d1_node is None or d1_node.depth >= self.max_depth:
+                continue
+            round_num += 1
+            try:
+                actions = get_actions_fn(d1_node.scheduler)
+            except Exception:
+                continue
+            for action_key, child_scheduler in actions.items():
+                if action_key == 0:
+                    continue
+                self.stats['actions_tried'] += 1
+                child_fp = ScheduleFingerprint.from_scheduler(child_scheduler)
+                is_new = child_fp not in egraph.fingerprint_to_id
+                child_id = egraph.add(child_scheduler, depth=d1_node.depth + 1)
+                if is_new:
+                    total_new += 1
+                    self.stats['actions_valid'] += 1
+                    child_node = egraph.nodes[child_id]
+                    h = self._heuristic_cost(child_scheduler)
+                    child_node.cost_lo = h
+                    heapq.heappush(pq, (h, child_id))
+                else:
+                    total_merged += 1
+                    self.stats['nodes_merged'] += 1
+                d1_node.children[action_key] = child_id
+                if egraph.num_nodes >= self.max_nodes:
+                    break
+            if egraph.num_nodes >= self.max_nodes:
+                break
+
+        if self.verbose:
+            print(f"  [egraph] BFS phase: {len(depth1_nodes)} depth-1 nodes expanded, "
+                  f"{egraph.num_nodes} total nodes, pq={len(pq)}")
+
+        # ── Phase 1: A*-like priority expansion for depth 2+ ─────────────
         while pq and egraph.num_nodes < self.max_nodes:
             round_num += 1
             priority, nid = heapq.heappop(pq)
@@ -484,52 +575,64 @@ class EGraphScheduleSearch:
     def extract(self, egraph: ScheduleEGraph, top_k: int = None) -> list[ENode]:
         """Extract the top-K cheapest schedule states from the e-graph.
 
-        Uses a multi-criteria ranking:
-        1. Heuristic cost (TC usage, parallelism, etc.)
-        2. Depth (more opts = more optimized, break ties toward deeper)
-        3. Diversity (ensure different structural strategies are represented)
+        Uses depth-stratified sampling to guarantee representation from each
+        depth level, then fills remaining slots from overall ranking.
+        This prevents deep-but-bad candidates from crowding out good shallow ones.
         """
         if top_k is None:
             top_k = self.max_time_candidates
 
         candidates = list(egraph.nodes.values())
 
-        # Score: heuristic cost + depth bonus (heavily favor deeper nodes)
+        # Score by heuristic only (no depth bonus — v5 heuristic is depth-neutral)
         scored = []
         for node in candidates:
-            # Recompute heuristic (might have changed if we updated the function)
             h = self._heuristic_cost(node.scheduler)
             node.cost_lo = h
-            # Primary: heuristic cost. Secondary: prefer deeper nodes (more optimized)
-            depth_bonus = node.depth * 200.0
-            score = h - depth_bonus
-            scored.append((score, node))
-
+            scored.append((h, node))
         scored.sort(key=lambda x: x[0])
 
-        # Deduplicate by fingerprint AND ensure strategy diversity
         seen_fps = set()
-        # Track "strategy" = frozenset of opt types used
-        seen_strategies: dict[frozenset, int] = {}
-        max_per_strategy = max(2, top_k // 4)  # Allow at most top_k/4 per strategy
-
         unique = []
-        for _, node in scored:
-            fp = node.fingerprint
-            if fp in seen_fps:
-                continue
-            seen_fps.add(fp)
 
-            # Classify by opt types used (e.g. frozenset({TC, LOCAL, UPCAST}))
-            strategy = frozenset(o.op.name for o in node.scheduler.applied_opts)
+        # Phase 1: Depth-stratified sampling — take top-2 per depth level
+        from collections import defaultdict
+        depth_buckets = defaultdict(list)
+        for score, node in scored:
+            if node.fingerprint not in seen_fps:
+                depth_buckets[node.depth].append((score, node))
+
+        per_depth = max(3, top_k // 5)
+        for depth in sorted(depth_buckets.keys()):
+            for _, node in depth_buckets[depth][:per_depth]:
+                if node.fingerprint not in seen_fps:
+                    seen_fps.add(node.fingerprint)
+                    unique.append(node)
+                if len(unique) >= top_k:
+                    break
+            if len(unique) >= top_k:
+                break
+
+        # Phase 2: Fill remaining from overall best (with strategy diversity)
+        from collections import Counter
+        seen_strategies: dict[frozenset, int] = {}
+        max_per_strategy = max(4, top_k // 2)
+
+        for _, node in scored:
+            if len(unique) >= top_k:
+                break
+            if node.fingerprint in seen_fps:
+                continue
+            seen_fps.add(node.fingerprint)
+
+            opt_counts = Counter(o.op.name for o in node.scheduler.applied_opts)
+            strategy = frozenset(opt_counts.items())
             count = seen_strategies.get(strategy, 0)
             if count >= max_per_strategy:
-                continue  # Enough of this strategy, try others
+                continue
             seen_strategies[strategy] = count + 1
 
             unique.append(node)
-            if len(unique) >= top_k:
-                break
 
         return unique
 
