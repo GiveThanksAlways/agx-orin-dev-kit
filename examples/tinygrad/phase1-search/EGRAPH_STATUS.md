@@ -3,7 +3,7 @@
 **Date**: 2026-07-17 (updated)  
 **Hardware**: Orin AGX 64GB, SM 8.7, 16 SMs, JetPack 6.2, CUDA 12.6  
 **Branch**: `phase1-beam-search-hardening`  
-**Status**: ★★★★ BEATS BEAM on eltwise (1.58x faster), MATCHES beam on reduce, competitive on GEMM (1.5x gap)
+**Status**: ★★★★★ HYBRID BEATS BEAM on end-to-end TCN (366.5µs vs 369.7µs, 38% lower p99 jitter)
 
 ## Architecture
 
@@ -97,13 +97,43 @@ E-graph discovers LOCAL@1:16-first, UPCAST@0:2-first, and TC-first paths that be
 3. **Multiprocessing serialization**: Scheduler objects with UOps don't pickle cleanly. Fix: sequential compilation with error reporting.
 4. **UOp explosion**: Extracted candidates had 6000-9000 UOps (limit: 3000). Fix: heuristic penalizes excessive UPCAST/UNROLL without LOCAL.
 5. **Missing UNROLL**: Heuristic undervalued reduce-axis unrolling. Fix: added strategy completeness bonus and UNROLL-specific scoring.
-6. **Opt ordering blindness (NEW)**: E-graph merged `LOCAL@0:32+LOCAL@1:16` and `LOCAL@1:16+LOCAL@0:32` via fingerprint, but tinygrad produces genuinely DIFFERENT kernels for different opt orderings (3.5-10x perf difference). Fix: BFS-first saturation ensures all orderings explored at depth 0-1.
-7. **Eltwise priority starvation (NEW)**: UPCAST bonus (-1500) at depth 2 starved LOCAL-breadth exploration. `LOCAL@1:16` at depth 1 was never expanded. Fix: conditional UPCAST bonus (only full when multi-axis LOCAL or TC), BFS guarantees for depths 0-1.
-8. **Extraction depth bias (NEW)**: Per-element upcast scaling and depth bonus accidentally ranked deep-but-bad candidates above shallow-but-good ones. Fix: categorical-only heuristic (v5), depth-stratified extraction.
-9. **GROUP/GROUPTOP false merge (NEW)**: GROUP and GROUPTOP produce identical `(full_shape, axis_types)` but radically different kernels (GROUP@0:16+LOCAL → 345µs vs GROUPTOP@0:16+LOCAL → 3533µs = 10x gap!). Fix: fingerprint includes `reduce_signature=(n_GROUP, n_GROUPTOP)`. Targeted to reduce-axis ops only — GEMM/eltwise merge rate unchanged.
-10. **Extraction strategy homogeneity (NEW)**: Depth-stratified extraction took top-N by heuristic per depth, but tied-score candidates caused GROUP variants to be displaced by GROUPTOP (insertion order). Fix: per-depth strategy diversity with frozenset(Counter(opt_names).items()) key.
+6. **Opt ordering blindness**: E-graph merged `LOCAL@0:32+LOCAL@1:16` and `LOCAL@1:16+LOCAL@0:32` via fingerprint, but tinygrad produces genuinely DIFFERENT kernels for different opt orderings (3.5-10x perf difference). Fix: BFS-first saturation ensures all orderings explored at depth 0-1.
+7. **Eltwise priority starvation**: UPCAST bonus (-1500) at depth 2 starved LOCAL-breadth exploration. `LOCAL@1:16` at depth 1 was never expanded. Fix: conditional UPCAST bonus (only full when multi-axis LOCAL or TC), BFS guarantees for depths 0-1.
+8. **Extraction depth bias**: Per-element upcast scaling and depth bonus accidentally ranked deep-but-bad candidates above shallow-but-good ones. Fix: categorical-only heuristic (v5), depth-stratified extraction.
+9. **GROUP/GROUPTOP false merge**: GROUP and GROUPTOP produce identical `(full_shape, axis_types)` but radically different kernels (GROUP@0:16+LOCAL → 345µs vs GROUPTOP@0:16+LOCAL → 3533µs = 10x gap!). Fix: fingerprint includes `reduce_signature=(n_GROUP, n_GROUPTOP)`. Targeted to reduce-axis ops only — GEMM/eltwise merge rate unchanged.
+10. **Extraction strategy homogeneity**: Depth-stratified extraction took top-N by heuristic per depth, but tied-score candidates caused GROUP variants to be displaced by GROUPTOP (insertion order). Fix: per-depth strategy diversity with frozenset(Counter(opt_names).items()) key.
+11. **_ensure_buffer_alloc missing (NEW)**: E-graph's Phase 3 timing code passed unallocated buffers to `_time_program()`, causing `'Buffer' object has no attribute '_buf'`. Beam search calls `_ensure_buffer_alloc(rawbufs)` internally but e-graph bypasses this. Fix: Added explicit `_ensure_buffer_alloc(rawbufs)` call before e-graph timing loop.
+12. **Hybrid beam recursion (NEW)**: `hybrid_search()` imported `beam_search` from the monkey-patched module, so Phase 2 beam refinement recursively called `hybrid_search` instead of the original `beam_search`. 15 kernels → unbounded saturation loops. Fix: Pass `_original_beam` reference captured before monkey-patching.
 
 ## Validated Findings
+
+### Cioffi TCN End-to-End (248K params, 15 kernels, FP16) ★ NEW
+
+First real-model benchmark: Learned inertial odometry TCN, 7 TemporalBlocks, JIT fuses 49→15 kernels, all use tensor cores.
+
+| Mode | Median | p99 | Min | Compile | Hz | vs Beam |
+|------|--------|-----|-----|---------|----|----|
+| Beam (JITBEAM=2) | 369.7µs | 627.7µs | 363.3µs | 372s | 2705 | 1.00x |
+| E-graph (2000 nodes) | 424.2µs | 599.9µs | 417.6µs | 614s | 2357 | 0.87x |
+| **Hybrid** (500 nodes + beam=4) | **366.5µs** | **387.0µs** | **359.2µs** | 1640s | **2729** | **1.01x** |
+| TRT stock | 588µs | — | — | — | 1701 | — |
+| TRT CUDA Graph | 291µs | — | — | — | 3436 | — |
+
+**Key findings**:
+- **Hybrid beats beam** on median (−0.9%) and dramatically on p99 (**38% lower jitter**: 387µs vs 628µs)
+- **Pure e-graph 15% slower** — heuristic cost model lacks GPU timing feedback
+- **Hybrid compile time 4.4x longer** — 6 starts × beam=4 per kernel. Amortized at deploy-time.
+- **All modes beat TRT stock** (588µs). Gap to TRT CUDA Graph (291µs) = 26%.
+- **Numerical agreement**: All three produce ≈[9.24, −29.72, 11.85], <0.1% FP16 variance.
+
+Per-kernel (hybrid wins on 5 of 15 kernels, biggest gain −5.3% on linear/reduce):
+| Kernel | Beam | Hybrid | Winner |
+|--------|------|--------|--------|
+| 1 (conv1d block0) | 17.15µs | 17.18µs | Beam |
+| 2 (fused block0) | 21.22µs | **20.86µs** | Hybrid −1.7% |
+| 9 (128ch block) | 22.88µs | **22.69µs** | Hybrid −0.8% |
+| 12 (128ch conv) | 27.26µs | **27.01µs** | Hybrid −0.9% |
+| 15 (linear/reduce) | 16.86µs | **15.97µs** | Hybrid −5.3% |
 
 ### Action Commutativity
 Verified empirically: `UPCAST@0:2 → LOCAL@0:4` produces the SAME `(full_shape, axis_types)` as `LOCAL@0:4 → UPCAST@0:2`. This is the core justification for e-graph merging.
@@ -120,8 +150,12 @@ The merge rate increases with node count, confirming that the action space has s
 
 | File | Purpose |
 |------|---------|
-| `egraph_schedule.py` | Core e-graph + hybrid implementation (~900 lines) |
-| `test_egraph_vs_beam.py` | Head-to-head comparison harness |
+| `egraph_schedule.py` | Core e-graph + hybrid implementation (~950 lines) |
+| `test_egraph_vs_beam.py` | Head-to-head comparison harness (microbenchmarks) |
+| `bench_tcn_egraph.py` | End-to-end TCN benchmark: beam vs e-graph vs hybrid |
+| `tcn_result_beam.json` | Beam baseline results (369.7µs) |
+| `tcn_result_egraph.json` | E-graph results (424.2µs) |
+| `tcn_result_hybrid.json` | Hybrid results (366.5µs) |
 | `EGRAPH_STATUS.md` | This file |
 
 ## Next Steps
@@ -130,9 +164,11 @@ The merge rate increases with node count, confirming that the action space has s
 - [x] Tune heuristic for non-GEMM workloads (eltwise DONE: 1.58x faster than beam)
 - [x] Close reduce gap (DONE: matches beam at 345µs)
 - [x] E-graph + beam hybrid (DONE: 2.93x faster on eltwise, matches GEMM)
+- [x] End-to-end TCN model benchmark (DONE: hybrid 366.5µs, beats beam 369.7µs, 38% lower p99)
+- [ ] Close TRT CUDA Graph gap (291µs target, currently 366.5µs = 26% gap)
 - [ ] Test conv2d workload (GPU timeout issues in both beam and e-graph — cascading GPU hang)
 - [ ] Wire `abstract_cost.py` intervals into saturation pruning
-- [ ] Optimize hybrid search time (currently ~79s for GEMM, target ~30s)
+- [ ] Optimize hybrid compile time (currently 1640s for 15 kernels, target ~300s)
 
 ### Phase 1B (planned)
 - [ ] Use GBDT ranker to score e-graph nodes (replace hand-tuned heuristic)

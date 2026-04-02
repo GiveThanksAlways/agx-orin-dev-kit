@@ -723,6 +723,8 @@ class EGraphScheduleSearch:
         dev = Device[scheduler.ren.device]
         var_vals = {k.expr: int(k.vmax + k.vmin) // 2 for k in scheduler.ast.variables()}
         from tinygrad.codegen import get_program
+        from tinygrad.codegen.opt.search import _ensure_buffer_alloc
+        rawbufs = _ensure_buffer_alloc(rawbufs)
 
         timed_results = []
         seen_libs = set()
@@ -844,7 +846,8 @@ def egraph_search(s, rawbufs, amt=64, allow_test_size=True, disable_cache=False,
 # ── Hybrid: E-graph discovers diverse starts, beam refines each ──────────
 
 def hybrid_search(s, rawbufs, egraph_nodes=500, egraph_depth=3,
-                  num_starts=5, beam_width=4, verbose=False):
+                  num_starts=5, beam_width=4, verbose=False,
+                  _original_beam=None):
     """Hybrid e-graph + beam search.
 
     Phase 1: Quick e-graph saturation (shallow depth, few nodes) discovers
@@ -853,7 +856,9 @@ def hybrid_search(s, rawbufs, egraph_nodes=500, egraph_depth=3,
 
     This combines e-graph's ordering diversity with beam's deep refinement.
     """
-    from tinygrad.codegen.opt.search import beam_search
+    if _original_beam is None:
+        from tinygrad.codegen.opt.search import beam_search
+        _original_beam = beam_search
 
     st_total = time.perf_counter()
 
@@ -912,9 +917,9 @@ def hybrid_search(s, rawbufs, egraph_nodes=500, egraph_depth=3,
                 print(f"[hybrid] Phase 2: beam from {label} "
                       f"(opts={start_sched.applied_opts})")
 
-            result = beam_search(start_sched.copy(), rawbufs,
-                                 amt=beam_width, allow_test_size=True,
-                                 disable_cache=True)
+            result = _original_beam(start_sched.copy(), rawbufs,
+                                    amt=beam_width, allow_test_size=True,
+                                    disable_cache=True)
 
             # Time the result
             from tinygrad.codegen.opt.search import _time_program
@@ -957,22 +962,40 @@ def hybrid_search(s, rawbufs, egraph_nodes=500, egraph_depth=3,
 # ── Install: monkey-patch tinygrad's search module ───────────────────────
 
 def install(abstract_cost_model=None, verbose=False, max_depth=5,
-            max_nodes=3000, max_time_candidates=32):
-    """Replace tinygrad's beam_search with e-graph search."""
+            max_nodes=3000, max_time_candidates=32, mode="egraph",
+            hybrid_nodes=500, hybrid_depth=3, hybrid_starts=5, hybrid_beam=4):
+    """Replace tinygrad's beam_search with e-graph or hybrid search.
+
+    Args:
+        mode: "egraph" for pure e-graph, "hybrid" for e-graph+beam hybrid
+        hybrid_*: Parameters for hybrid mode
+    """
     import tinygrad.codegen.opt.search as search_module
     original_beam = search_module.beam_search
 
-    def patched_beam(s, rawbufs, amt, allow_test_size=True, disable_cache=False):
-        return egraph_search(
-            s, rawbufs, amt=amt,
-            allow_test_size=allow_test_size,
-            disable_cache=disable_cache,
-            abstract_cost_model=abstract_cost_model,
-            verbose=verbose,
-            max_depth=max_depth,
-            max_nodes=max_nodes,
-            max_time_candidates=max_time_candidates,
-        )
+    if mode == "hybrid":
+        def patched_beam(s, rawbufs, amt, allow_test_size=True, disable_cache=False):
+            return hybrid_search(
+                s, rawbufs,
+                egraph_nodes=hybrid_nodes,
+                egraph_depth=hybrid_depth,
+                num_starts=hybrid_starts,
+                beam_width=hybrid_beam,
+                verbose=verbose,
+                _original_beam=original_beam,
+            )
+    else:
+        def patched_beam(s, rawbufs, amt, allow_test_size=True, disable_cache=False):
+            return egraph_search(
+                s, rawbufs, amt=amt,
+                allow_test_size=allow_test_size,
+                disable_cache=disable_cache,
+                abstract_cost_model=abstract_cost_model,
+                verbose=verbose,
+                max_depth=max_depth,
+                max_nodes=max_nodes,
+                max_time_candidates=max_time_candidates,
+            )
 
     search_module.beam_search = patched_beam
     return original_beam  # return original for restore
