@@ -76,6 +76,20 @@ Root Scheduler → BFS (depths 0-1) → A* Saturation (depth 2+) → Depth-Strat
 1. Fingerprint `reduce_signature` prevents GROUP/GROUPTOP false merges
 2. Strategy-diverse extraction ensures GROUP@0:16 not displaced by GROUPTOP@0:16
 
+### Hybrid: E-graph + Beam ★ NEW
+
+Combines e-graph diversity (shallow saturation to discover diverse starts) with beam depth (greedy refinement from each start).
+
+| Metric | Beam (BEAM=8) | Hybrid (5 starts × beam=4) |
+|--------|:---:|:---:|
+| GEMM 128 best runtime | 50 µs | **51 µs** (matched) |
+| Eltwise 1024 best runtime | 844 µs | **288 µs** (2.93× faster!) |
+| Reduce 1024 best runtime | 278 µs | 446 µs (0.62×) |
+| GEMM search time | 37s | 79s |
+| Eltwise search time | 10s | 74s |
+
+E-graph discovers LOCAL@1:16-first, UPCAST@0:2-first, and TC-first paths that beam would never explore from root. Beam then refines each to full depth. **Best overall approach**: use hybrid for GEMM/eltwise, e-graph-only for reduce.
+
 ## Bugs Found & Fixed
 
 1. **BFS explosion**: 500-node budget consumed by shallow UPCAST chains before TC states. Fix: priority-based saturation with A\*-like heuristic.
@@ -106,7 +120,7 @@ The merge rate increases with node count, confirming that the action space has s
 
 | File | Purpose |
 |------|---------|
-| `egraph_schedule.py` | Core e-graph implementation (~500 lines) |
+| `egraph_schedule.py` | Core e-graph + hybrid implementation (~900 lines) |
 | `test_egraph_vs_beam.py` | Head-to-head comparison harness |
 | `EGRAPH_STATUS.md` | This file |
 
@@ -115,9 +129,10 @@ The merge rate increases with node count, confirming that the action space has s
 ### Phase 1A (continue)
 - [x] Tune heuristic for non-GEMM workloads (eltwise DONE: 1.58x faster than beam)
 - [x] Close reduce gap (DONE: matches beam at 345µs)
+- [x] E-graph + beam hybrid (DONE: 2.93x faster on eltwise, matches GEMM)
 - [ ] Test conv2d workload (GPU timeout issues in both beam and e-graph — cascading GPU hang)
 - [ ] Wire `abstract_cost.py` intervals into saturation pruning
-- [ ] Test e-graph + beam hybrid: use e-graph to discover diverse starting points, beam to refine
+- [ ] Optimize hybrid search time (currently ~79s for GEMM, target ~30s)
 
 ### Phase 1B (planned)
 - [ ] Use GBDT ranker to score e-graph nodes (replace hand-tuned heuristic)

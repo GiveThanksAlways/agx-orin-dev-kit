@@ -841,6 +841,119 @@ def egraph_search(s, rawbufs, amt=64, allow_test_size=True, disable_cache=False,
     return searcher.search(s, rawbufs)
 
 
+# ── Hybrid: E-graph discovers diverse starts, beam refines each ──────────
+
+def hybrid_search(s, rawbufs, egraph_nodes=500, egraph_depth=3,
+                  num_starts=5, beam_width=4, verbose=False):
+    """Hybrid e-graph + beam search.
+
+    Phase 1: Quick e-graph saturation (shallow depth, few nodes) discovers
+    diverse starting points — different opt orderings that beam would miss.
+    Phase 2: Run mini beam search from each starting point to refine deeply.
+
+    This combines e-graph's ordering diversity with beam's deep refinement.
+    """
+    from tinygrad.codegen.opt.search import beam_search
+
+    st_total = time.perf_counter()
+
+    # ── Phase 1: E-graph discovers diverse starting points ───────────
+    # Shallow saturation: depth 2-3, few nodes, extract by strategy diversity
+    searcher = EGraphScheduleSearch(
+        max_depth=egraph_depth,
+        max_nodes=egraph_nodes,
+        max_time_candidates=num_starts * 4,  # extract more, pick best per strategy
+        enable_abstract_pruning=False,
+        verbose=verbose,
+    )
+
+    egraph = ScheduleEGraph(max_depth=egraph_depth, max_nodes=egraph_nodes)
+    root_id = egraph.add(s.copy(), depth=0)
+
+    from tinygrad.codegen.opt.search import get_kernel_actions
+    get_actions = lambda sched: get_kernel_actions(sched, include_0=False)
+    searcher.saturate(egraph, get_actions)
+
+    # Extract multi-strategy candidates
+    candidates = searcher.extract(egraph, top_k=num_starts * 4)
+
+    # Deduplicate by strategy (pick best heuristic score per strategy type)
+    from collections import Counter
+    strategy_best: dict[frozenset, tuple[float, object]] = {}
+    for node in candidates:
+        if node.depth == 0:
+            continue  # skip root — beam from root is just normal beam search
+        opt_counts = Counter(o.op.name for o in node.scheduler.applied_opts)
+        strategy = frozenset(opt_counts.items())
+        h = searcher._heuristic_cost(node.scheduler)
+        if strategy not in strategy_best or h < strategy_best[strategy][0]:
+            strategy_best[strategy] = (h, node.scheduler)
+
+    # Sort by heuristic and pick top-N diverse starts
+    diverse_starts = sorted(strategy_best.values(), key=lambda x: x[0])[:num_starts]
+
+    if verbose:
+        print(f"[hybrid] Phase 1: e-graph found {len(diverse_starts)} diverse starts "
+              f"from {egraph.num_nodes} nodes in {time.perf_counter() - st_total:.1f}s")
+        for i, (h, sched) in enumerate(diverse_starts):
+            print(f"  start {i+1}: heuristic={h:.0f} opts={sched.applied_opts}")
+
+    # Always include root as a baseline start
+    all_starts = [(0, s.copy())] + diverse_starts
+
+    # ── Phase 2: Beam refine from each start ─────────────────────────
+    best_scheduler = s
+    best_time = float('inf')
+
+    for i, (h, start_sched) in enumerate(all_starts):
+        try:
+            label = "root" if i == 0 else f"start-{i}"
+            if verbose:
+                print(f"[hybrid] Phase 2: beam from {label} "
+                      f"(opts={start_sched.applied_opts})")
+
+            result = beam_search(start_sched.copy(), rawbufs,
+                                 amt=beam_width, allow_test_size=True,
+                                 disable_cache=True)
+
+            # Time the result
+            from tinygrad.codegen.opt.search import _time_program
+            from tinygrad.codegen import get_program
+            from tinygrad.device import Device
+
+            p = get_program(result.copy().get_optimized_ast(name_override=f"hybrid_{label}"),
+                            result.ren)
+            dev = Device[result.ren.device]
+            var_vals = {k.expr: int(k.vmax + k.vmin) // 2 for k in s.ast.variables()}
+            lib = p.lib if p.lib is not None else dev.compiler.compile(p.src)
+            tms = _time_program(p, lib, var_vals, rawbufs,
+                                allow_test_size=True,
+                                clear_l2=hasattr(dev, 'invalidate_caches'),
+                                cnt=3)
+            t = min(tms)
+
+            if verbose:
+                from tinygrad.helpers import time_to_str
+                print(f"  → {time_to_str(t)} opts={result.applied_opts}")
+
+            if t < best_time:
+                best_time = t
+                best_scheduler = result
+
+        except Exception as e:
+            if verbose:
+                print(f"  → FAILED: {type(e).__name__}: {e}")
+            continue
+
+    total_time = time.perf_counter() - st_total
+    if verbose:
+        from tinygrad.helpers import time_to_str
+        print(f"[hybrid] Best: {time_to_str(best_time)} in {total_time:.1f}s "
+              f"({len(all_starts)} starts × beam={beam_width})")
+
+    return best_scheduler
+
+
 # ── Install: monkey-patch tinygrad's search module ───────────────────────
 
 def install(abstract_cost_model=None, verbose=False, max_depth=5,
