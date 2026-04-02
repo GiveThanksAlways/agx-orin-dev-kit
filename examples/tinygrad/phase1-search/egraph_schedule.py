@@ -1,0 +1,733 @@
+"""
+egraph_schedule.py — Phase 1A: E-Graph Equality Saturation for Schedule Optimization
+=====================================================================================
+Replaces greedy beam search with equality-saturation-based exploration of the
+schedule action space.
+
+Key insight: beam search is ORDER-DEPENDENT. Applying UPCAST@0:4 before LOCAL@1:8
+may reach a different (worse) optimum than the reverse order. An e-graph explores
+all orderings simultaneously, finding the globally cheapest schedule.
+
+Architecture:
+    1. E-Graph data structure with union-find for equivalence classes
+    2. E-nodes represent scheduler states (full_shape + axis_types + applied_opts)
+    3. Edges are OptOps actions (UPCAST, LOCAL, TC, etc.)
+    4. Saturation: apply all valid actions from all frontier states
+    5. Extraction: use abstract cost model to find cheapest leaf state
+    6. Verification: timing top-K extracted candidates on real hardware
+
+This is NOT classical equality saturation (which merges semantically equivalent
+terms). Schedule states produce different programs. Instead, we use the e-graph
+structure to:
+    - Detect when two action sequences reach the SAME compiled program (merge)
+    - Systematically explore the action space without beam-width truncation
+    - Prune dominated branches early using abstract cost bounds
+
+The e-graph stops growing when:
+    - No new unique states are discovered (action-space exhaustion)
+    - Abstract cost pruning eliminates all remaining frontiers
+    - A configurable depth/size limit is reached
+
+Usage:
+    from egraph_schedule import EGraphScheduleSearch
+    searcher = EGraphScheduleSearch(abstract_cost_model=acm)
+    best_scheduler = searcher.search(scheduler, rawbufs)
+"""
+import math, time, hashlib, functools
+from dataclasses import dataclass, field
+from typing import Optional
+from collections import defaultdict
+
+# ── Union-Find with path compression and union by rank ──────────────────
+
+class UnionFind:
+    """Weighted quick-union with path compression."""
+    __slots__ = ('parent', 'rank')
+
+    def __init__(self):
+        self.parent: dict[int, int] = {}
+        self.rank: dict[int, int] = {}
+
+    def make_set(self, x: int):
+        if x not in self.parent:
+            self.parent[x] = x
+            self.rank[x] = 0
+
+    def find(self, x: int) -> int:
+        # Path compression (iterative to avoid stack overflow)
+        root = x
+        while self.parent[root] != root:
+            root = self.parent[root]
+        while self.parent[x] != root:
+            self.parent[x], x = root, self.parent[x]
+        return root
+
+    def union(self, a: int, b: int) -> int:
+        """Merge sets containing a and b; return new representative."""
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return ra
+        if self.rank[ra] < self.rank[rb]:
+            ra, rb = rb, ra
+        self.parent[rb] = ra
+        if self.rank[ra] == self.rank[rb]:
+            self.rank[ra] += 1
+        return ra
+
+    def same_set(self, a: int, b: int) -> bool:
+        return self.find(a) == self.find(b)
+
+
+# ── E-Node: a scheduler state in the e-graph ────────────────────────────
+
+@dataclass(frozen=True, slots=True)
+class ScheduleFingerprint:
+    """Compact identity for a scheduler state. Two schedulers with the same
+    fingerprint will produce the same compiled kernel.
+
+    CRITICAL: only includes (full_shape, axis_types) — NOT applied_opts.
+    Different action orderings (e.g., [UPCAST, LOCAL] vs [LOCAL, UPCAST])
+    can produce identical final states. The fingerprint captures the
+    DESTINATION, not the PATH, enabling e-graph merges."""
+    full_shape: tuple
+    axis_types: tuple
+
+    @staticmethod
+    def from_scheduler(s) -> 'ScheduleFingerprint':
+        return ScheduleFingerprint(
+            full_shape=tuple(s.full_shape),
+            axis_types=tuple(s.axis_types),
+        )
+
+
+@dataclass
+class ENode:
+    """A node in the schedule e-graph."""
+    id: int
+    scheduler: object  # Scheduler instance
+    fingerprint: ScheduleFingerprint
+    depth: int  # number of opts applied from root
+    children: dict  # action_key -> child ENode id
+    cost_lo: float = float('inf')  # abstract cost lower bound (cycles)
+    cost_hi: float = float('inf')  # abstract cost upper bound (cycles)
+    timed: Optional[float] = None  # actual GPU timing (seconds), None if not timed
+
+
+# ── E-Graph: the main data structure ─────────────────────────────────────
+
+class ScheduleEGraph:
+    """E-graph over schedule states. Merges states that produce identical
+    compiled kernels (same fingerprint) via union-find."""
+
+    def __init__(self, max_depth: int = 6, max_nodes: int = 5000):
+        self.uf = UnionFind()
+        self.nodes: dict[int, ENode] = {}
+        self.fingerprint_to_id: dict[ScheduleFingerprint, int] = {}
+        self.next_id = 0
+        self.max_depth = max_depth
+        self.max_nodes = max_nodes
+        self._frontier: list[int] = []  # nodes to expand next
+
+    def _alloc_id(self) -> int:
+        nid = self.next_id
+        self.next_id += 1
+        return nid
+
+    def add(self, scheduler, depth: int = 0) -> int:
+        """Add a scheduler state. Returns its e-class representative.
+        If an equivalent state exists, merges and returns the existing rep."""
+        fp = ScheduleFingerprint.from_scheduler(scheduler)
+
+        # Check if equivalent state already exists
+        if fp in self.fingerprint_to_id:
+            existing_id = self.fingerprint_to_id[fp]
+            return self.uf.find(existing_id)
+
+        nid = self._alloc_id()
+        self.uf.make_set(nid)
+        self.nodes[nid] = ENode(
+            id=nid,
+            scheduler=scheduler,
+            fingerprint=fp,
+            depth=depth,
+            children={},
+        )
+        self.fingerprint_to_id[fp] = nid
+        self._frontier.append(nid)
+        return nid
+
+    def merge(self, a: int, b: int) -> int:
+        """Merge two e-classes. The more-optimized one becomes representative."""
+        return self.uf.union(a, b)
+
+    def get_node(self, nid: int) -> ENode:
+        return self.nodes[self.uf.find(nid)]
+
+    @property
+    def num_nodes(self) -> int:
+        return len(self.nodes)
+
+    @property
+    def num_classes(self) -> int:
+        return len(set(self.uf.find(nid) for nid in self.nodes))
+
+    def pop_frontier(self) -> list[int]:
+        """Get current frontier and reset it."""
+        f = self._frontier
+        self._frontier = []
+        return f
+
+    def all_leaf_nodes(self) -> list[ENode]:
+        """Get all nodes with no children (leaf states = final schedules)."""
+        return [n for n in self.nodes.values() if not n.children]
+
+    def all_nodes_by_cost(self) -> list[ENode]:
+        """Get all nodes sorted by abstract cost lower bound."""
+        return sorted(self.nodes.values(), key=lambda n: n.cost_lo)
+
+
+# ── Schedule Search Engine ───────────────────────────────────────────────
+
+class EGraphScheduleSearch:
+    """E-graph-based schedule search. Drop-in replacement for beam_search().
+
+    Key differences from beam search:
+    1. Explores ALL valid action orderings (not just beam-width best)
+    2. Uses abstract cost model for pruning (not just compilation + timing)
+    3. Merges equivalent states (avoids redundant compilation)
+    4. Only times top candidates on real hardware at the end
+    """
+
+    def __init__(self, abstract_cost_model=None, max_depth=6, max_nodes=5000,
+                 max_time_candidates=32, prune_ratio=10.0,
+                 enable_abstract_pruning=True, verbose=False):
+        """
+        Args:
+            abstract_cost_model: AbstractCostModel instance for cost bounds
+            max_depth: Maximum number of sequential Opt actions to explore
+            max_nodes: Maximum e-graph nodes before stopping saturation
+            max_time_candidates: How many top candidates to time on hardware
+            prune_ratio: Prune nodes whose cost_lo > best_cost_hi * prune_ratio
+            enable_abstract_pruning: Whether to use abstract cost for pruning
+            verbose: Print exploration stats
+        """
+        self.acm = abstract_cost_model
+        self.max_depth = max_depth
+        self.max_nodes = max_nodes
+        self.max_time_candidates = max_time_candidates
+        self.prune_ratio = prune_ratio
+        self.enable_abstract_pruning = enable_abstract_pruning
+        self.verbose = verbose
+
+        # Statistics
+        self.stats = {
+            'nodes_created': 0,
+            'nodes_merged': 0,
+            'nodes_pruned': 0,
+            'actions_tried': 0,
+            'actions_valid': 0,
+            'saturation_rounds': 0,
+            'candidates_timed': 0,
+            'wall_time_saturate': 0.0,
+            'wall_time_compile': 0.0,
+            'wall_time_time': 0.0,
+        }
+
+    def _compute_abstract_cost(self, scheduler) -> tuple[float, float]:
+        """Compute abstract cost interval for a scheduler state.
+        Returns (lo, hi) in estimated cycles."""
+        if self.acm is None:
+            return (0.0, float('inf'))
+        try:
+            # Build candidate dict from scheduler state
+            candidate = self._scheduler_to_candidate(scheduler)
+            interval = self.acm.bound(candidate)
+            return (interval.lo, interval.hi)
+        except Exception:
+            return (0.0, float('inf'))
+
+    def _scheduler_to_candidate(self, scheduler) -> dict:
+        """Convert Scheduler state to the dict format AbstractCostModel expects."""
+        from tinygrad.uop.ops import AxisType
+        shape = list(scheduler.full_shape)
+        types = list(scheduler.axis_types)
+
+        # Extract schedule parameters
+        global_size = []
+        local_size = []
+        upcast_size = []
+        reduce_size = []
+        has_tc = False
+
+        for s, t in zip(shape, types):
+            if t == AxisType.LOOP:
+                global_size.append(s)
+            elif t in (AxisType.LOCAL, AxisType.WARP):
+                local_size.append(s)
+            elif t == AxisType.UPCAST:
+                upcast_size.append(s)
+            elif t in (AxisType.REDUCE, AxisType.UNROLL):
+                reduce_size.append(s)
+            elif t == AxisType.GROUP_REDUCE:
+                reduce_size.append(s)
+
+        total_global = max(1, math.prod(global_size)) if global_size else 1
+        total_local = max(1, math.prod(local_size)) if local_size else 1
+        total_upcast = max(1, math.prod(upcast_size)) if upcast_size else 1
+        total_reduce = max(1, math.prod(reduce_size)) if reduce_size else 1
+
+        # Check for tensor core usage
+        for opt in scheduler.applied_opts:
+            if opt.op.name == 'TC':
+                has_tc = True
+
+        return {
+            'full_shape': tuple(shape),
+            'axis_types': tuple(str(t) for t in types),
+            'global_size': total_global,
+            'local_size': total_local,
+            'upcast_size': total_upcast,
+            'reduce_size': total_reduce,
+            'has_tc': has_tc,
+            'block_size': total_local,
+            'grid_size': total_global,
+            'n_ops': total_global * total_local * total_upcast * total_reduce,
+            'applied_opts': [str(o) for o in scheduler.applied_opts],
+        }
+
+    def _heuristic_cost(self, scheduler) -> float:
+        """Fast heuristic cost estimate for priority queue ordering.
+
+        Optimal GEMM schedules use TC + LOCAL + UPCAST + UNROLL in combination.
+        Each alone is insufficient. The heuristic values *completeness* of the
+        optimization strategy, not just individual opt types.
+
+        Beam's winning pattern for 128x128 GEMM:
+          TC → LOCAL → UPCAST → UNROLL(reduce) → LOCAL → UPCAST = 51µs
+        """
+        from tinygrad.uop.ops import AxisType
+        shape = list(scheduler.full_shape)
+        types = list(scheduler.axis_types)
+
+        # Count opt types applied
+        opt_names = [o.op.name for o in scheduler.applied_opts]
+        has_tc = 'TC' in opt_names
+        has_local = 'LOCAL' in opt_names
+        has_upcast = 'UPCAST' in opt_names
+        has_unroll = 'UNROLL' in opt_names
+        has_thread = 'THREAD' in opt_names
+
+        total_local = 1
+        total_upcast = 1
+        total_unroll = 1
+
+        for s, t in zip(shape, types):
+            if t in (AxisType.LOCAL, AxisType.WARP):
+                total_local *= s
+            elif t == AxisType.UPCAST:
+                total_upcast *= s
+            elif t == AxisType.UNROLL:
+                total_unroll *= s
+
+        cost = 0.0
+
+        # ── TC: mandatory for GEMM performance ──
+        if has_tc:
+            cost -= 10000.0
+
+        # ── LOCAL/THREAD: distributes work across SMs ──
+        if has_local or has_thread:
+            cost -= 2000.0
+            if total_local >= 32:
+                cost -= 500.0
+            if total_local >= 128:
+                cost -= 300.0
+
+        # ── UPCAST: vectorization (moderation is key) ──
+        if has_upcast:
+            cost -= 1500.0
+        if total_upcast <= 32:
+            cost -= min(total_upcast, 16) * 20.0
+        else:
+            cost += (total_upcast - 32) * 100.0
+
+        # ── UNROLL: reduce loop unrolling is critical for perf ──
+        if has_unroll:
+            cost -= 2000.0
+        if total_unroll > 1 and total_unroll <= 32:
+            cost -= total_unroll * 30.0
+
+        # ── Completeness bonus: having LOCAL + UPCAST + UNROLL ──
+        strategy_types = sum([has_local or has_thread, has_upcast, has_unroll])
+        cost -= strategy_types * 800.0
+
+        # ── Axis diversity: spreading LOCAL across axes ──
+        local_axes = set(o.axis for o in scheduler.applied_opts if o.op.name == 'LOCAL')
+        if len(local_axes) >= 2:
+            cost -= 500.0
+
+        # ── Penalize UOp explosion risk ──
+        if not has_local and not has_thread:
+            est_work = total_upcast * total_unroll
+            if est_work > 64:
+                cost += est_work * 10.0
+
+        # ── Depth bonus ──
+        cost -= len(scheduler.applied_opts) * 20.0
+
+        return cost
+
+    def saturate(self, egraph: ScheduleEGraph, get_actions_fn) -> None:
+        """Priority-based saturation: expand most-promising nodes first (A*-like).
+
+        Instead of BFS (expand all frontier), uses a priority queue ordered by
+        a cost heuristic. This focuses exploration on the most promising part
+        of the schedule space, avoiding the combinatorial explosion of BFS.
+
+        Args:
+            egraph: The ScheduleEGraph to saturate
+            get_actions_fn: Function(scheduler) -> dict of valid actions
+        """
+        import heapq
+
+        st = time.perf_counter()
+        best_cost_hi = float('inf')
+        round_num = 0
+
+        # Priority queue: (heuristic_cost, node_id)
+        pq: list[tuple[float, int]] = []
+
+        # Initialize with frontier
+        for nid in egraph.pop_frontier():
+            node = egraph.nodes[nid]
+            h = self._heuristic_cost(node.scheduler)
+            node.cost_lo = h
+            heapq.heappush(pq, (h, nid))
+
+        total_new = 0
+        total_merged = 0
+        total_pruned = 0
+
+        while pq and egraph.num_nodes < self.max_nodes:
+            round_num += 1
+            priority, nid = heapq.heappop(pq)
+
+            node = egraph.nodes.get(nid)
+            if node is None:
+                continue
+            if node.depth >= self.max_depth:
+                continue
+
+            # Abstract cost pruning
+            if self.enable_abstract_pruning and self.acm is not None:
+                cost_lo, cost_hi = self._compute_abstract_cost(node.scheduler)
+                node.cost_lo = cost_lo
+                node.cost_hi = cost_hi
+                if cost_hi < best_cost_hi:
+                    best_cost_hi = cost_hi
+                if cost_lo > best_cost_hi * self.prune_ratio:
+                    total_pruned += 1
+                    self.stats['nodes_pruned'] += 1
+                    continue
+
+            # Get all valid actions
+            try:
+                actions = get_actions_fn(node.scheduler)
+            except Exception:
+                continue
+
+            batch_new = 0
+            for action_key, child_scheduler in actions.items():
+                if action_key == 0:
+                    continue
+                self.stats['actions_tried'] += 1
+
+                child_fp = ScheduleFingerprint.from_scheduler(child_scheduler)
+                is_new = child_fp not in egraph.fingerprint_to_id
+
+                child_id = egraph.add(child_scheduler, depth=node.depth + 1)
+
+                if is_new:
+                    batch_new += 1
+                    total_new += 1
+                    self.stats['actions_valid'] += 1
+
+                    child_node = egraph.nodes[child_id]
+                    h = self._heuristic_cost(child_scheduler)
+                    child_node.cost_lo = h
+                    heapq.heappush(pq, (h, child_id))
+                else:
+                    total_merged += 1
+                    self.stats['nodes_merged'] += 1
+
+                node.children[action_key] = child_id
+
+                if egraph.num_nodes >= self.max_nodes:
+                    break
+
+            if self.verbose and round_num % 50 == 0:
+                print(f"  [egraph] Expanded {round_num} nodes: "
+                      f"{egraph.num_nodes} total, {total_new} new, "
+                      f"{total_merged} merged, {total_pruned} pruned, "
+                      f"pq={len(pq)}")
+
+        self.stats['saturation_rounds'] = round_num
+        self.stats['nodes_created'] = egraph.num_nodes
+        self.stats['wall_time_saturate'] = time.perf_counter() - st
+
+        if self.verbose:
+            print(f"  [egraph] Saturation done: {round_num} expansions, "
+                  f"{egraph.num_nodes} nodes, {egraph.num_classes} classes, "
+                  f"{total_new} new, {total_merged} merged, {total_pruned} pruned "
+                  f"in {self.stats['wall_time_saturate']:.2f}s")
+
+    def extract(self, egraph: ScheduleEGraph, top_k: int = None) -> list[ENode]:
+        """Extract the top-K cheapest schedule states from the e-graph.
+
+        Uses a multi-criteria ranking:
+        1. Heuristic cost (TC usage, parallelism, etc.)
+        2. Depth (more opts = more optimized, break ties toward deeper)
+        3. Diversity (ensure different structural strategies are represented)
+        """
+        if top_k is None:
+            top_k = self.max_time_candidates
+
+        candidates = list(egraph.nodes.values())
+
+        # Score: heuristic cost + depth bonus (heavily favor deeper nodes)
+        scored = []
+        for node in candidates:
+            # Recompute heuristic (might have changed if we updated the function)
+            h = self._heuristic_cost(node.scheduler)
+            node.cost_lo = h
+            # Primary: heuristic cost. Secondary: prefer deeper nodes (more optimized)
+            depth_bonus = node.depth * 200.0
+            score = h - depth_bonus
+            scored.append((score, node))
+
+        scored.sort(key=lambda x: x[0])
+
+        # Deduplicate by fingerprint AND ensure strategy diversity
+        seen_fps = set()
+        # Track "strategy" = frozenset of opt types used
+        seen_strategies: dict[frozenset, int] = {}
+        max_per_strategy = max(2, top_k // 4)  # Allow at most top_k/4 per strategy
+
+        unique = []
+        for _, node in scored:
+            fp = node.fingerprint
+            if fp in seen_fps:
+                continue
+            seen_fps.add(fp)
+
+            # Classify by opt types used (e.g. frozenset({TC, LOCAL, UPCAST}))
+            strategy = frozenset(o.op.name for o in node.scheduler.applied_opts)
+            count = seen_strategies.get(strategy, 0)
+            if count >= max_per_strategy:
+                continue  # Enough of this strategy, try others
+            seen_strategies[strategy] = count + 1
+
+            unique.append(node)
+            if len(unique) >= top_k:
+                break
+
+        return unique
+
+    def search(self, scheduler, rawbufs, get_actions_fn=None,
+               time_fn=None, compile_fn=None) -> object:
+        """Full e-graph schedule search. Drop-in for beam_search().
+
+        Args:
+            scheduler: Initial Scheduler state
+            rawbufs: Raw buffers for timing
+            get_actions_fn: Function to get valid actions (default: tinygrad's)
+            time_fn: Function to time a compiled program
+            compile_fn: Function to compile a scheduler state
+
+        Returns:
+            Best Scheduler state (timed on real hardware)
+        """
+        from tinygrad.codegen.opt.search import get_kernel_actions, _time_program
+        from tinygrad.device import Device
+        from tinygrad.uop.ops import sym_infer
+
+        if get_actions_fn is None:
+            get_actions_fn = lambda s: get_kernel_actions(s, include_0=False)
+
+        st_total = time.perf_counter()
+
+        # ── Phase 1: Saturation ──────────────────────────────────────────
+        egraph = ScheduleEGraph(
+            max_depth=self.max_depth,
+            max_nodes=self.max_nodes,
+        )
+
+        # Add root state
+        root_id = egraph.add(scheduler, depth=0)
+        root_node = egraph.nodes[root_id]
+        root_node.cost_lo, root_node.cost_hi = self._compute_abstract_cost(scheduler)
+
+        if self.verbose:
+            print(f"[egraph] Starting saturation from root shape={scheduler.full_shape}")
+            print(f"[egraph] Root abstract cost: [{root_node.cost_lo:.0f}, {root_node.cost_hi:.0f}]")
+
+        self.saturate(egraph, get_actions_fn)
+
+        if self.verbose:
+            print(f"[egraph] Saturation complete: {egraph.num_nodes} nodes, "
+                  f"{egraph.num_classes} classes, "
+                  f"{self.stats['saturation_rounds']} rounds in "
+                  f"{self.stats['wall_time_saturate']:.2f}s")
+
+        # ── Phase 2: Extract top candidates ──────────────────────────────
+        candidates = self.extract(egraph)
+        if self.verbose:
+            print(f"[egraph] Extracted {len(candidates)} candidates for timing")
+
+        if not candidates:
+            if self.verbose:
+                print("[egraph] No candidates found, returning original scheduler")
+            return scheduler
+
+        # ── Phase 3: Compile and time on real hardware ───────────────────
+        #
+        # Sequential compilation + timing (matching beam_search's per-candidate flow)
+        st_compile = time.perf_counter()
+        dev = Device[scheduler.ren.device]
+        var_vals = {k.expr: int(k.vmax + k.vmin) // 2 for k in scheduler.ast.variables()}
+        from tinygrad.codegen import get_program
+
+        timed_results = []
+        seen_libs = set()
+        compile_failures = 0
+
+        for ci, node in enumerate(candidates):
+            try:
+                s = node.scheduler.copy()
+                if self.verbose:
+                    print(f"  [compile {ci+1}/{len(candidates)}] depth={node.depth} "
+                          f"shape={s.full_shape} opts={node.scheduler.applied_opts}")
+                p = get_program(s.get_optimized_ast(name_override="egraph_test"), s.ren)
+                if p.uops is None:
+                    compile_failures += 1
+                    if self.verbose:
+                        print(f"    FAIL: uops is None")
+                    continue
+                if len(p.uops) >= 3000:
+                    compile_failures += 1
+                    if self.verbose:
+                        print(f"    FAIL: too many uops ({len(p.uops)})")
+                    continue
+
+                lib = p.lib if p.lib is not None else dev.compiler.compile(p.src)
+                lib_hash = hash(lib) if isinstance(lib, bytes) else id(lib)
+                if lib_hash in seen_libs:
+                    if self.verbose:
+                        print(f"    SKIP: duplicate lib")
+                    continue
+                seen_libs.add(lib_hash)
+
+                tms = _time_program(p, lib, var_vals, rawbufs,
+                                    early_stop=timed_results[0][1] * 3 if timed_results else None,
+                                    allow_test_size=True,
+                                    clear_l2=hasattr(dev, 'invalidate_caches'),
+                                    cnt=3)
+                best_time = min(tms)
+                timed_results.append((node.scheduler, best_time))
+                node.timed = best_time
+                self.stats['candidates_timed'] += 1
+
+                if self.verbose:
+                    from tinygrad.helpers import time_to_str
+                    print(f"    OK: {time_to_str(best_time)} "
+                          f"(inf={best_time == float('inf')})")
+
+            except Exception as e:
+                compile_failures += 1
+                if self.verbose:
+                    import traceback
+                    print(f"    EXCEPTION: {type(e).__name__}: {e}")
+                    traceback.print_exc()
+                continue
+
+        self.stats['wall_time_compile'] = time.perf_counter() - st_compile
+        self.stats['compile_failures'] = compile_failures
+
+        if not timed_results:
+            if self.verbose:
+                print("[egraph] All candidates failed compilation/timing, returning original")
+            return scheduler
+
+        # Sort by actual timing
+        timed_results.sort(key=lambda x: x[1])
+        best_scheduler, best_time = timed_results[0]
+
+        if self.verbose:
+            from tinygrad.helpers import time_to_str
+            print(f"[egraph] Best schedule: {time_to_str(best_time)} "
+                  f"opts={best_scheduler.applied_opts}")
+            print(f"[egraph] Total search time: {time.perf_counter() - st_total:.2f}s "
+                  f"({self.stats['candidates_timed']} timed out of "
+                  f"{egraph.num_nodes} explored)")
+
+        return best_scheduler
+
+
+# ── Convenience wrapper matching beam_search() signature ─────────────────
+
+def egraph_search(s, rawbufs, amt=64, allow_test_size=True, disable_cache=False,
+                  abstract_cost_model=None, verbose=False, max_depth=5,
+                  max_nodes=3000, max_time_candidates=None):
+    """Drop-in replacement for tinygrad's beam_search().
+
+    Args:
+        s: Scheduler state
+        rawbufs: Buffer list
+        amt: Beam width (used to set max_time_candidates)
+        allow_test_size: Whether to use test sizes for timing
+        disable_cache: Whether to skip cache lookups
+        abstract_cost_model: Optional AbstractCostModel for pruning
+        verbose: Print exploration stats
+        max_depth: Maximum optimization depth
+        max_nodes: Maximum e-graph nodes
+        max_time_candidates: Override for number of candidates to time
+
+    Returns:
+        Best Scheduler state
+    """
+    if max_time_candidates is None:
+        max_time_candidates = min(amt, 64)
+
+    searcher = EGraphScheduleSearch(
+        abstract_cost_model=abstract_cost_model,
+        max_depth=max_depth,
+        max_nodes=max_nodes,
+        max_time_candidates=max_time_candidates,
+        verbose=verbose,
+    )
+
+    return searcher.search(s, rawbufs)
+
+
+# ── Install: monkey-patch tinygrad's search module ───────────────────────
+
+def install(abstract_cost_model=None, verbose=False, max_depth=5,
+            max_nodes=3000, max_time_candidates=32):
+    """Replace tinygrad's beam_search with e-graph search."""
+    import tinygrad.codegen.opt.search as search_module
+    original_beam = search_module.beam_search
+
+    def patched_beam(s, rawbufs, amt, allow_test_size=True, disable_cache=False):
+        return egraph_search(
+            s, rawbufs, amt=amt,
+            allow_test_size=allow_test_size,
+            disable_cache=disable_cache,
+            abstract_cost_model=abstract_cost_model,
+            verbose=verbose,
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+            max_time_candidates=max_time_candidates,
+        )
+
+    search_module.beam_search = patched_beam
+    return original_beam  # return original for restore
