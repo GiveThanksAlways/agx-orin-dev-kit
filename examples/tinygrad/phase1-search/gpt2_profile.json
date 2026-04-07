@@ -1,0 +1,32 @@
+{
+  "model": {
+    "name": "gpt2_prefill_128",
+    "desc": "GPT-2 124M prefill seq=128",
+    "params": "~124M equivalent shapes",
+    "dim": 768,
+    "n_heads": 12,
+    "n_layers": 12,
+    "seq_len": 128
+  },
+  "n_kernels": 3,
+  "n_tc": 0,
+  "n_shfl": 0,
+  "n_smem": 0,
+  "median_us": 15708.764,
+  "min_us": 15620.589,
+  "p99_us": 16555.836,
+  "kernels": [
+    {
+      "idx": 0,
+      "type": "HCQGraph"
+    },
+    {
+      "idx": 1,
+      "type": "HCQGraph"
+    },
+    {
+      "idx": 2,
+      "type": "HCQGraph"
+    }
+  ]
+}

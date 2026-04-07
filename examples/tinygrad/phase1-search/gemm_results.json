@@ -1,0 +1,151 @@
+[
+  {
+    "name": "gemm_128x128x128",
+    "flops": 4194304,
+    "mem_bytes": 98304,
+    "hong_kung_bytes": 0,
+    "theory_us": 0.6000732511292883,
+    "ai": 42.666666666666664,
+    "category": "gemm",
+    "uses_tc": true,
+    "compile_s": 6.06,
+    "n_kernels": 1,
+    "ptx": [
+      {
+        "lines": 237,
+        "cp_async": false,
+        "mma_sync": true,
+        "wmma": true,
+        "bar_sync": 0,
+        "ld_global": 0,
+        "st_global": 0,
+        "ld_shared": 0,
+        "st_shared": 0,
+        "fma": 0,
+        "mad": 0,
+        "shfl": false,
+        "prefetch": false,
+        "regs": 124,
+        "smem": 1024,
+        "threads_per_block": 32,
+        "global_size": [
+          4,
+          8,
+          1
+        ],
+        "local_size": [
+          32,
+          1,
+          1
+        ],
+        "opts": [
+          "Opt(op=OptOps.TC, axis=0, arg=(-1, 0, 1))",
+          "Opt(op=OptOps.UPCAST, axis=1, arg=4)",
+          "Opt(op=OptOps.UNROLL, axis=0, arg=0)"
+        ],
+        "uses_tc": true
+      }
+    ],
+    "median_us": 346.97,
+    "min_us": 333.4,
+    "p99_us": 372.14,
+    "std_us": 8.62,
+    "gap_to_theory": 578.2,
+    "achieved_bw_gbs": 0.3,
+    "achieved_tflops": 0.012,
+    "peak_bw_gbs": 163.8,
+    "peak_tc_tflops": 26.0,
+    "bw_efficiency": 0.002,
+    "compute_efficiency": 0.0
+  },
+  {
+    "name": "gemm_512x512x512",
+    "flops": 268435456,
+    "mem_bytes": 1572864,
+    "hong_kung_bytes": 0,
+    "theory_us": 10.324440615384615,
+    "ai": 170.66666666666666,
+    "category": "gemm",
+    "uses_tc": true,
+    "compile_s": 37.18,
+    "n_kernels": 1,
+    "ptx": [
+      {
+        "lines": 247,
+        "cp_async": false,
+        "mma_sync": true,
+        "wmma": true,
+        "bar_sync": 0,
+        "ld_global": 0,
+        "st_global": 0,
+        "ld_shared": 0,
+        "st_shared": 0,
+        "fma": 0,
+        "mad": 0,
+        "shfl": false,
+        "prefetch": false,
+        "regs": 110,
+        "smem": 1024,
+        "threads_per_block": 32,
+        "global_size": [
+          8,
+          16,
+          1
+        ],
+        "local_size": [
+          32,
+          1,
+          1
+        ],
+        "opts": [
+          "Opt(op=OptOps.TC, axis=0, arg=(-1, 0, 1))",
+          "Opt(op=OptOps.UPCAST, axis=0, arg=4)",
+          "Opt(op=OptOps.UPCAST, axis=1, arg=4)",
+          "Opt(op=OptOps.SWAP, axis=0, arg=1)"
+        ],
+        "uses_tc": true
+      }
+    ],
+    "median_us": 880.49,
+    "min_us": 870.63,
+    "p99_us": 888.46,
+    "std_us": 4.35,
+    "gap_to_theory": 85.3,
+    "achieved_bw_gbs": 1.8,
+    "achieved_tflops": 0.305,
+    "peak_bw_gbs": 163.8,
+    "peak_tc_tflops": 26.0,
+    "bw_efficiency": 0.011,
+    "compute_efficiency": 0.012
+  },
+  {
+    "name": "gemm_1024x1024x1024",
+    "error": "database is locked",
+    "category": "gemm"
+  },
+  {
+    "name": "gemm_2048x2048x2048",
+    "error": "database is locked",
+    "category": "gemm"
+  },
+  {
+    "name": "gemm_4096x4096x4096",
+    "error": "database is locked",
+    "category": "gemm"
+  },
+  {
+    "name": "gemm_1x4096x4096",
+    "error": "database is locked",
+    "category": "gemm"
+  },
+  {
+    "name": "gemm_32x4096x4096",
+    "error": "database is locked",
+    "category": "gemm"
+  },
+  {
+    "name": "gemm_1x128x6400",
+    "error": "database is locked",
+    "category": "gemm"
+  }
+]

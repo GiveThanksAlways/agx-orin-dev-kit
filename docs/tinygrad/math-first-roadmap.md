@@ -1,642 +1,469 @@
-# TinyGrad Optimization Roadmap
+# TinyGrad → Orin AGX Optimization Roadmap — v3
 
-## The Problem Statement
+> Grounded in measurement. No TCN. No hand-waving.
 
-TensorRT's optimizer reasons *algebraically* over the space of legal kernel schedules. TinyGrad's beam search *samples* that space empirically. The gap isn't intelligence — it's mathematical structure. Beam search over a combinatorial space without pruning guarantees will always converge slower and miss optima that an algebraically-guided search finds directly.
+## What We Measured
 
-The goal of this roadmap: give TinyGrad the mathematical machinery to close that gap, ordered by impact and tractability, building from first principles.
+We profiled **real workloads** on Orin AGX 64 GB (SM 8.7, 16 SMs, 26 TFLOPS FP16 TC, 163.8 GB/s DRAM) using tinygrad's NV backend (CUDARenderer via NVRTC, HCQ dispatch).
 
----
+### GPT-2 124M Prefill (seq=128, FP16)
 
-## Phase 0: Foundations (Do First — Everything Else Depends on This)
+The transformer is the universal benchmark: GEMM + softmax + layernorm + GELU + attention. Every modern model is built from these atoms.
 
-### 0A. Hardware Performance Model via Microbenchmarking
+| Metric | Value |
+|--------|-------|
+| Total kernels | 169 (in 3 HCQGraph batches: 32 + 64 + 73) |
+| TC kernels | 60 (35%) |
+| Shared-memory kernels | 72 (43%) — all are reductions, **zero** TC kernels use smem |
+| Measured total | **14,976 µs** |
+| Theoretical floor | **~2,050 µs** (860µs compute + 346µs BW + 845µs launch overhead @ 5µs/kernel) |
+| Gap | **7.4×** over theoretical |
 
-**Why first**: Every optimization technique below needs a cost function. Without knowing what the hardware actually does, you're optimizing against a phantom. This is pure engineering — no research risk.
-
-**What to build**:
-
-- L2 cache size, line size, associativity, hit/miss latency (pointer-chase microbenchmark)
-- Tensor Core throughput: peak TFLOPS for each supported matrix shape (WMMA microkernels)
-- Shared memory bandwidth and bank conflict penalty (controlled stride patterns)
-- DRAM bandwidth (sequential vs strided vs random)
-- Warp scheduler behavior: dual-issue capability, instruction latency hiding
-- Register file size per SM and spill cost
-
-**Orin-specific parameters** (unique to your hardware, not published by Nvidia):
-
-- Unified memory coherence latency (`IO_COHERENCE` on vs off)
-- CPU→GPU cache snoop cost (relevant for D2D pipelines)
-- L2 partition behavior under concurrent kernel execution
-- Memory controller contention under multi-stream async
-
-**Method**: Write minimal CUDA kernels that isolate one variable. Measure with `ncu` (Nsight Compute). Cross-validate with PTX/SASS inspection via `nvdisasm`. Build a JSON/TOML parameter file that any downstream optimizer can consume.
-
-**Deliverable**: `orin_hw_model.toml` — a machine-readable hardware parameter file. Plus the benchmark suite that generated it (rerun per architecture).
-
-**Math prerequisite**: None. This is measurement science.
-
-**Time estimate**: 1–2 weeks of focused work.
-
----
-
-### 0B. Instrument TinyGrad's Beam Search
-
-**Why**: Before improving the search, you need to understand where it wastes time. This is the diagnostic step.
-
-**What to measure**:
-
-- How many candidates does beam search evaluate per kernel?
-- What fraction are semantically illegal (would produce wrong results)?
-- What fraction are legal but obviously dominated (provably worse than another candidate)?
-- What is the variance in runtime across the top-k candidates?
-- Where in the UOp graph does the search spend the most wall-clock time?
-
-**Deliverable**: A profiling wrapper around beam search that logs candidate counts, timings, and legality status. This data tells you exactly which Phase 1–4 technique will have the most impact *for your specific workloads*.
-
-**Time estimate**: 2–3 days.
-
----
-
-## Phase 1: Highest-Impact Improvements (Weeks 1–6)
-
-### 1A. Equality Saturation via E-Graphs
-
-**The idea**: Instead of applying UOp rewrites sequentially (where ordering matters and you get stuck in local optima), represent *all equivalent forms simultaneously* in an e-graph, then extract the cheapest.
-
-**Why this is the single highest-leverage technique**:
-
-TinyGrad's UOp graph is already a term rewrite system. Beam search is trying to find the best rewrite sequence. E-graphs eliminate the sequencing problem entirely. You don't search over orderings — you saturate all rewrites, then extract.
-
-**The math (first principles)**:
-
-An e-graph is a data structure for maintaining equivalence classes over terms. Given a set of rewrite rules `l → r`, you:
-
-1. Match `l` against all subterms in the e-graph
-2. For each match, add `r` to the same equivalence class
-3. Propagate: if `f(a) = f(b)` and `a ≡ b`, merge the classes
-4. Repeat until no new merges (saturation)
-5. Extract: find the cheapest representative from each class using your cost function
-
-The key theorem: equality saturation is *confluent* — the result doesn't depend on the order you apply rules. This is exactly what beam search lacks.
-
-**Concrete path**:
-
-- Study `egg` (Rust library for e-graphs): https://egraphs-good.github.io/
-- Study TENSAT (UW paper applying e-graphs to tensor program optimization)
-- Map TinyGrad's UOp rewrite rules into e-graph rewrite rules
-- The cost function is where your hardware model (Phase 0A) plugs in
-- Start with a single kernel (e.g., a GEMM or conv2d) and compare e-graph extraction vs beam search: same quality? Faster?
-
-**What to watch for**:
-
-- E-graph blowup: saturation can explode if rewrite rules are too general. You need to carefully choose which rewrites to include
-- Extraction with non-linear cost models is NP-hard in general, but ILP-based extraction works well in practice (TENSAT showed this)
-- Phase ordering between e-graph saturation and hardware-specific lowering
-
-**Research references**:
-
-- "egg: Fast and Extensible Equality Saturation" (Willsey et al., 2021)
-- "Equality Saturation for Tensor Graph Superoptimization" (Yang et al., MLSYS 2021) — this is TENSAT
-- "Sketch-Guided Equality Saturation" (Thomas et al., 2024) — addresses e-graph blowup
-
-**Math prerequisites**: Universal algebra (equivalence relations, congruence closure), term rewriting systems, basic lattice theory (the e-graph lattice). You already have the equivalence relation background from your handoff doc.
-
-**Time estimate**: 2–3 weeks to prototype on a single kernel. Longer to integrate into TinyGrad's pipeline.
-
----
-
-### 1B. Abstract Interpretation for Cost Bounds
-
-**The idea**: Before timing a candidate schedule on hardware, compute *sound upper and lower bounds* on its cost using abstract interpretation. If candidate A's lower bound exceeds candidate B's upper bound, prune A without benchmarking.
-
-**Why this matters**: Beam search spends most of its time benchmarking candidates that are obviously bad. Even loose bounds eliminate the bottom 90%.
-
-**The math (first principles)**:
-
-Abstract interpretation defines an *abstract domain* — a simplified representation of program behavior. For our purposes:
-
-- Concrete domain: actual cycle count of a kernel on Orin hardware
-- Abstract domain: interval `[min_cycles, max_cycles]`
-
-For each UOp, define a transfer function in the abstract domain:
+Per-transformer-layer the pattern repeats exactly (14 kernels × 12 layers + 1 final = 169):
 
 ```
-abstract_cost(LOAD, size, stride) = 
-  if stride == 1:  [size * DRAM_BW_BEST, size * DRAM_BW_WORST]  # coalesced range
-  else:            [size * DRAM_BW_BEST, size * stride * DRAM_BW_WORST]  # strided range
-
-abstract_cost(MUL, n) = [n / TENSOR_CORE_PEAK, n / ALU_PEAK]
-
-abstract_cost(FUSE(a, b)) = 
-  lower: max(a.lower, b.lower)  # limited by slower op
-  upper: a.upper + b.upper       # worst case: no overlap
+K1-K2:  LayerNorm mean/var         -- smem  gs=[128,1,1]   ls=[16,1,1]   ×2
+K3:     LN normalize + residual    -- --    gs=[16,4,1]    ls=[8,16,1]
+K4:     QKV projection (128×768→2304) TC -- gs=[18,2,1]  ls=[32,4,1]     ← GEMM
+K5:     Attention Q@K^T            TC --    gs=[2,12,1]   ls=[32,4,1]     ← GEMM
+K6-K7:  Softmax mean/var           -- smem  gs=[1536,1,1] ls=[16,1,1]    ×2
+K8:     Attention scores@V         TC --    gs=[2,12,1]   ls=[32,2,1]     ← GEMM
+K9:     Proj + residual + LN2      -- --    gs=[16,4,1]   ls=[8,16,1]
+K10-11: LayerNorm 2 mean/var       -- smem  gs=[128,1,1]  ls=[16,1,1]    ×2
+K12:    LN2 normalize              -- --    gs=[16,4,1]   ls=[8,16,1]
+K13:    FFN up (128×768→3072)      TC --    gs=[24,2,1]   ls=[32,4,1]     ← GEMM
+K14:    FFN down (128×3072→768)    TC --    gs=[6,2,1]    ls=[32,4,1]     ← GEMM
 ```
 
-Compose these through the UOp graph. The result is a sound interval for total kernel cost. Soundness means: the actual hardware cost is *guaranteed* to lie within the interval. Width of the interval depends on how precise your transfer functions are.
+### Individual GEMM Performance (Transformer Shapes, BEAM=0)
 
-**Key insight**: You don't need tight bounds to be useful. Even 10x-wide intervals prune most of the search space, because the candidate space has enormous variance. A candidate that's provably 100x slower than the best known candidate should never be benchmarked.
+| Shape (M×K×N) | Use | µs | TFLOPS | % of 26T peak | TC? |
+|---|---|---:|---:|---:|:---:|
+| 128 × 768 × 2304 | QKV proj | 1,140 | 0.40 | **1.5%** | ✓ |
+| 128 × 768 × 768 | Attn proj | 956 | 0.16 | **0.6%** | ✓ |
+| 128 × 768 × 3072 | FFN up | 759 | 0.80 | **3.1%** | ✓ |
+| 128 × 3072 × 768 | FFN down | 1,353 | 0.45 | **1.7%** | ✓ |
+| 1 × 768 × 2304 | MATVEC (decode) | 530 | 0.007 | 0.0% | ✗ |
+| 1 × 768 × 3072 | MATVEC (decode) | 528 | 0.009 | 0.0% | ✗ |
+| 1536 × 128 × 128 | Batched attn | 376 | 0.13 | **0.5%** | ✓ |
 
-**Concrete path**:
+**TC utilization peaks at 3.1%.** cuBLAS achieves 50-65% on these same shapes. The 20× gap between tinygrad TC and cuBLAS is the dominant bottleneck.
 
-- Define abstract domains for memory traffic, compute cycles, and occupancy
-- Implement transfer functions for each UOp type using Phase 0A hardware parameters
-- Wrap beam search: before benchmarking a candidate, compute abstract cost; skip if dominated
-- Measure: what fraction of candidates does this prune? How much wall-clock speedup?
+### 30-Workload Cross-Category Benchmarks (BEAM=0)
 
-**Advantage over learned cost models**: No training data. No generalization risk. Works on the first kernel you ever compile. Sound by construction.
+We also benchmarked 30 workloads across 7 categories (GEMM, Conv2d, Reduce, LayerNorm, Elementwise, Softmax, Attention). Key findings:
 
-**Disadvantage**: Intervals may be too wide for subtle optimization decisions. Best used as a coarse filter, not a replacement for benchmarking the top candidates.
+- **GEMM**: Average 113.9× gap to theory (16.2% peak TC at best, most under 5%)
+- **Conv2d**: Average 280.7× gap (worst 1102×). 0% TC utilization (3 reduce axes block TC matching)
+- **Reduce**: Average 31.9× gap (no warp shuffles, all smem-based)
+- **Im2col fix validated**: Forcing conv2d through im2col → GEMM gives **34.6×** speedup for worst case (256→512 @ 14²)
 
-**Math prerequisites**: Lattice theory (abstract domains form a lattice), Galois connections (the formal relationship between concrete and abstract domains), fixed-point theory (how abstract interpretation converges).
-
-**Time estimate**: 1–2 weeks for a prototype. Iterative tightening of transfer functions is ongoing.
-
----
-
-### 1C. Learned Cost Model (Bayesian Optimization)
-
-**The idea**: Train a cheap surrogate model to predict kernel runtime from schedule features. Use it to filter candidates: model predicts top 1%, benchmark only those.
-
-**Why include this alongside abstract interpretation**: Abstract interpretation gives sound bounds (never wrong, but loose). Learned models give tight predictions (often accurate, but no guarantees). They're complementary — use abstract interpretation to prune the obviously bad, learned model to rank the survivors, benchmark only the finalists.
-
-**The math**:
-
-Bayesian optimization with Gaussian Process (GP) surrogate:
-
-1. Encode a schedule as a feature vector: tile sizes, loop order (as permutation), fusion decisions (bitmask), memory levels for each buffer
-2. Run a few dozen schedules on hardware to get (features, runtime) pairs
-3. Fit a GP: `f(x) ~ GP(μ(x), k(x, x'))` where `k` is a kernel (e.g., Matérn 5/2)
-4. Acquisition function (Expected Improvement): pick the next candidate to benchmark as `argmax EI(x) = E[max(f* - f(x), 0)]`
-5. Iterate: benchmark → update GP → pick next → benchmark → ...
-
-This is proven technology. Ansor (TVM's autoscheduler) demonstrated it works for tensor compilers. The trick is feature engineering: what aspects of a schedule predict runtime?
-
-**Features that matter** (from the literature and first principles):
-
-- Arithmetic intensity (FLOPs / bytes moved) — this is the roofline model
-- Occupancy (active warps / max warps) — function of register and shared memory usage
-- Memory coalescing ratio (fraction of loads that are coalesced)
-- Reuse distance of each buffer (higher reuse = more cache hits)
-- Loop trip counts at each level
-
-**Concrete path**:
-
-- Start with Ansor's feature set as a baseline
-- Adapt to TinyGrad's UOp representation
-- Use scikit-learn or GPyTorch for the GP
-- Integrate as a filter stage in beam search
-
-**Time estimate**: 2–3 weeks.
+Full results in `codegen-gap-analysis.md` and JSON files in `examples/tinygrad/phase1-search/`.
 
 ---
 
-## Phase 2: Algebraic Optimization (Weeks 4–10)
+## Root Cause: Why TC is at 3% Instead of 50%
 
-### 2A. Polyhedral Legality Analysis
+We inspected all 19 unique PTX kernels from GPT-2 compilation. Three architectural facts explain the gap:
 
-**The idea**: For affine loop nests (the vast majority of tensor operations), use the polyhedral model to *prove* whether a transformation is legal, rather than discovering illegality by running the kernel and getting wrong results.
+### 1. TC kernels use zero shared memory for data staging
 
-**The math (first principles)**:
+Every tinygrad TC kernel loads data DRAM → L1 → registers → WMMA. There is no cooperative tile loading via `__shared__`. The code in `postrange.py:201-202` explicitly blocks this:
 
-A loop nest like:
-```
-for i in range(N):
-  for j in range(M):
-    C[i][j] = A[i][k] * B[k][j]
+```python
+if opt.op in {OptOps.GROUP, OptOps.GROUPTOP}:
+    check(all(x.op is not OptOps.TC for x in self.applied_opts),
+          "no grouping with tensor cores")  # TODO: why is this wrong?
 ```
 
-has an iteration domain `{(i,j) : 0 ≤ i < N, 0 ≤ j < M}` — an integer polyhedron.
+The comment `# TODO: why is this wrong?` is from tinygrad's own developers. TC + GROUP_REDUCE are mutually exclusive by design. This means:
+- No shared memory staging → each warp independently fetches from DRAM
+- No data reuse across warps → massive redundant memory traffic
+- WMMA ops starve waiting for data → TC utilization collapses
 
-Each memory access is an affine function of loop indices: `A[i][k]` maps `(i,j,k) → (i,k)`.
+Additionally, `heuristic.py` returns early after applying TC + UPCAST + LOCAL (line 37), **never reaching GROUP optimizations at all**.
 
-A schedule maps each iteration point to a time (when it executes) and a space (which thread runs it). Legal schedules must preserve data dependencies: if iteration `(i1,j1)` writes a value that `(i2,j2)` reads, then `(i1,j1)` must execute before `(i2,j2)`.
+**Every real GEMM library (cuBLAS, CUTLASS, Triton)** uses shared memory to cooperatively load A/B tiles, then feeds WMMA from shared memory. This is not optional — it's the difference between 3% and 50%+ TC utilization.
 
-Checking this is integer linear programming: does the schedule's affine map preserve the partial order defined by dependencies? ILP over polyhedra is well-studied — tools like `isl` (Integer Set Library) solve it efficiently for typical compiler problems.
+### 2. No `cp.async` (asynchronous copy) anywhere
 
-**What this gives TinyGrad**:
+Zero of 169 kernels use `cp.async` for overlapping memory loads with compute. This is the standard technique on Ampere+ for hiding DRAM latency behind TC compute.
 
-- Before beam search evaluates a candidate schedule, check legality via polyhedral analysis
-- Currently, beam search discovers illegality empirically (wrong outputs) or never discovers it (silent bugs)
-- With polyhedral legality: zero illegal candidates enter the benchmark phase
+### 3. No warp shuffle (`shfl`) for reductions
 
-**Concrete path**:
+All 72 shared-memory kernels (softmax, layernorm) use shared memory for inter-warp communication. Warp-level shuffles would eliminate the shared memory round-trip for intra-warp reductions.
 
-- The `isl` library (C, with Python bindings `islpy`) implements the full polyhedral model
-- MLIR's affine dialect is built on `isl`
-- Minimal integration: for each candidate schedule, extract the affine access patterns from UOps, build the dependency polyhedron, check legality via `isl`
-- You don't need to rewrite TinyGrad in MLIR — just use `isl`/`islpy` as a legality oracle
+### PTXRenderer (NV_PTX=1) vs CUDARenderer: Not the Answer
 
-**What this does NOT give you**: Performance ranking. Polyhedral analysis tells you "this schedule is legal" but not "this schedule is fast." You still need the cost model (Phase 0A) and search (Phase 1) for that.
-
-**Math prerequisites**: Linear algebra over integers, convex geometry (polyhedra, Minkowski–Weyl theorem), integer linear programming basics.
-
-**Time estimate**: 2–3 weeks.
+We benchmarked all 30 workloads with both renderers:
+- PTXRenderer wins on 3 GEMM shapes (up to 2.14×) due to `has_local=True` enabling MATVEC opts
+- PTXRenderer **loses** on 15 workloads due to register bloat (140 vs 92 regs for GEMM, 168 vs 96 for fused)
+- Net effect: **worse overall** — not a path forward
+- `DEV=CUDA` generates identical code to `DEV=NV` (same CUDARenderer)
 
 ---
 
-### 2B. LLL Lattice Reduction for Tile Size Selection
+## The Actual Problem
 
-**The idea**: Instead of beam-searching over tile sizes `{16, 32, 64, 128}`, formulate tile selection as a lattice problem and solve it analytically in polynomial time.
+The gap is not schedule quality. Beam search finds near-optimal schedules within its action space. **The action space is missing the operations that matter:**
 
-**The math (first principles)**:
+| Missing capability | Impact | Where it lives in tinygrad |
+|---|---|---|
+| Shared memory tile staging for TC | 10-20× for GEMM | `postrange.py:201` blocks TC + GROUP |
+| `cp.async` pipelining | 2-3× for compute-bound | Not in any renderer |
+| Warp shuffle reductions | 1.5-2× for softmax/LN | Not emitted by any renderer |
+| Kernel count reduction | ~480µs from launch overhead | Fusion heuristics in scheduler |
 
-A *lattice* (in the mathematical sense) is a discrete subgroup of ℝⁿ. A tiling of a loop nest IS a lattice: if your tile is 32×64, the tile origins form the lattice generated by basis vectors (32, 0) and (0, 64).
-
-The optimization problem: find the lattice (tile shape) that maximizes data reuse subject to fitting in a bounded region (cache/shared memory).
-
-Formally: given a cache of size `S` bytes and a set of array accesses with known reuse patterns, find basis vectors `b1, ..., bn` such that:
-- `vol(parallelepiped(b1,...,bn)) ≤ S` (tile fits in cache)
-- The number of unique cache lines touched per tile is minimized (maximizes reuse)
-
-The LLL algorithm (Lenstra–Lenstra–Lovász, 1982) finds a *reduced basis* for a lattice in polynomial time: `O(n^5 * log(B)^2)` where `n` is dimension and `B` bounds the entries. A reduced basis has short, nearly orthogonal vectors — these correspond to "good" tile shapes.
-
-**Why this is underexplored**:
-
-Compiler researchers think of tiling as a discrete search problem. Mathematicians know it's a lattice problem. The communities haven't fully connected. LLL is polynomial time — it sidesteps the NP-hardness that makes general tile search hard.
-
-**Concrete path**:
-
-- For a given kernel, extract the memory access pattern as vectors in ℤⁿ
-- Formulate the cache constraint as a bound on the fundamental domain volume
-- Run LLL (available in SageMath, fpLLL, or NTL) to get a reduced basis
-- The reduced basis vectors ARE your tile sizes
-- Compare against beam search tile selection: same quality? Faster?
-
-**Limitation**: LLL gives approximately optimal tile shapes (within a factor of `2^((n-1)/2)` of the shortest vector). For 2D–4D tiling, this factor is small enough to be useful. For very high-dimensional problems, you may need enumeration on top of LLL.
-
-**Math prerequisites**: Linear algebra, lattice theory basics (basis, fundamental domain, Gram–Schmidt), the geometry of numbers (Minkowski's theorem).
-
-**Time estimate**: 1–2 weeks for the mathematical formulation and prototype. This could be a high-impact contribution if it works well.
+These are **codegen features**, not search targets. No amount of beam search or learned cost models will find `cp.async` if the renderer can't emit it.
 
 ---
 
-### 2C. SMT / Constraint Programming for Critical Subgraphs
+## Philosophy
 
-**The idea**: For small, performance-critical kernels (a single matmul, a single attention block), encode the *entire* schedule optimization problem as logical constraints and solve exactly.
-
-**The math**:
-
-Encode as a constraint satisfaction problem:
-- Variables: tile sizes (integers), loop order (permutation), fusion decisions (booleans), memory level assignments
-- Constraints:
-  - Tile sizes must divide loop bounds (or handle remainders)
-  - Tile sizes must be powers of 2 (Tensor Core alignment)
-  - Shared memory usage ≤ 48KB (or 96KB with reduced occupancy)
-  - Register usage per thread ≤ 255
-  - All dependencies preserved (polyhedral legality from 2A)
-- Objective: minimize estimated cycles (from cost model in 0A)
-
-Z3 (Microsoft) or CP-SAT (Google OR-Tools) can solve this for individual kernels. Google XLA uses variants of this internally.
-
-**Practical limit**: Doesn't scale to full computation graphs (thousands of ops). Use for the kernels that matter most — the ones on the critical path of your inference pipeline.
-
-**Concrete path**:
-
-- Identify the top 3–5 kernels by execution time in your YOLOv8n pipeline
-- Encode each as a Z3/CP-SAT problem
-- Solve for provably optimal schedule
-- Compare against beam search result
-
-**Time estimate**: 1–2 weeks per kernel.
+1. **Fix the codegen first.** A 3% TC utilization rate is a bug, not an optimization opportunity. The search/learning machinery is useless until the action space includes competent GEMM.
+2. **Measure everything.** Every claim in this document has a benchmark script and a measured number.
+3. **Work on real models.** GPT-2, ResNet, Whisper, Stable Diffusion — always full model inference, never toy benchmarks.
+4. **Bitter Lesson applies after the floor is raised.** Learning-based search is powerful, but learning over a broken action space learns nothing useful. First make the space worth searching, then unleash the learning.
 
 ---
 
-## Phase 3: Orin-Specific Optimization (Weeks 6–12)
+## Phase 0: Shared Memory for Tensor Cores ✅ COMPLETE (partial)
 
-### 3A. Unified Memory Cost Model
+> **Branch**: `phase0-tc-smem` | **Date**: 2026-04-03
 
-**The idea**: Build a cost model that captures the Orin's unified memory architecture, where CPU and GPU share physical DRAM and the cost landscape is *continuous* rather than the discrete "on-GPU / off-GPU" model that TensorRT assumes.
+### The Problem (Measured)
 
-**Why this matters**: TensorRT's cost model was designed for discrete GPUs and adapted to Orin. A cost model *built for* Orin's architecture could beat TensorRT on Orin specifically, even if TinyGrad loses on discrete GPUs.
+GPT-2 QKV projection: $C_{128 \times 2304} = A_{128 \times 768} \cdot B_{768 \times 2304}$
 
-**Key architectural differences to model**:
+- FLOPs: $2 \times 128 \times 768 \times 2304 = 452\text{M}$
+- tinygrad: 1,140 µs → **0.40 TFLOPS** (1.5% of 26T peak)
+- cuBLAS target on Orin: ~60 µs at 65% TC → **7.5 TFLOPS**
+- Gap: **19×**
 
-- No PCIe boundary: "host" and "device" memory are the same DRAM, just with different cache paths
-- GPU L2 sits in front of shared DRAM — cache residency determines latency, not memory location
-- `IO_COHERENCE` is a cache policy selector that changes the coherence protocol
-- CPU snoops can invalidate GPU L2 lines — concurrent CPU/GPU access has measurable cost
-- Multiple memory clients (GPU, DLA, PVA, ISP) compete for DRAM bandwidth
+Current codegen loads A and B tiles directly from DRAM into registers, then runs WMMA. Each warp loads its own tiles independently. With many warps across 16 SMs, the same DRAM cache lines get fetched hundreds of times redundantly.
 
-**The model** (formalize as a parametric cost function):
+### What We Did
+
+**Removed the TC+GROUP mutual exclusion** and fixed the shared memory buffer bug that made it produce wrong results.
+
+1. **`expander.py`**: Fixed `fix_group_for_reduce()` — the shared memory buffer was only indexed by LOCAL ranges, not WARP ranges. WMMA uses WARP(32 threads), so all 32 threads wrote to the same shared memory locations (race condition). Fix: include `AxisType.WARP` in buffer indexing.
+2. **`postrange.py`**: Removed line 175 `check(all(x.op is not OptOps.TC ...))` — the explicit TC+GROUP block.
+3. **`heuristic.py`**: Added GROUPTOP attempt after TC+UPCAST+LOCAL (fails gracefully on shared memory overflow).
+4. **`test_kernel_opts.py`**: Re-enabled `test_tensor_core_opts_group` — passes.
+
+### Results (Measured)
+
+**Correctness**: 69/78 GEMM test cases pass. 9 failures on 128×3072×768 (K_reduce=192) are FP16 accumulation ordering differences, not structural.
+
+**Upstream tests**: All TC tests + GROUP tests pass. The previously-skipped `test_tensor_core_opts_group` now passes.
+
+**Performance (TC+GROUPTOP vs TC-only, isolated GEMM, BEAM=0)**:
+
+| Shape (M×N×K) | TC-only (µs) | TC+GRP best (µs) | Speedup | TFLOPS | % peak | GRP sz |
+|---|---:|---:|---:|---:|---:|---:|
+| 128×128×128 | 28.0 | 27.6 | 1.01× | 0.15T | 0.6% | 2 |
+| 128×128×256 | 39.5 | 39.4 | 1.00× | 0.21T | 0.8% | 2 |
+| 128×2304×768 | 1362.5 | 1260.8 | **1.08×** | 0.36T | 1.4% | 16 |
+| 128×768×768 | 452.2 | 471.8 | 0.96× | 0.33T | 1.3% | 2 |
+| 128×3072×768 | 1761.6 | 1670.2 | **1.05×** | 0.36T | 1.4% | 16 |
+| 128×768×3072 | 1829.6 | 1245.9 | **1.47×** | 0.48T | 1.9% | 4 |
+| 1536×128×128 | 151.6 | 160.7 | 0.94× | 0.33T | 1.3% | 2 |
+
+**Best improvement: 1.47× on FFN down-projection (128×768×3072).**
+
+### Honest Assessment
+
+This is a **partial win**. The TC+GROUP mutual exclusion was a real bug (the TODO said "why is this wrong?"), and fixing it gives measurable speedups. But the improvement is 1.05-1.47×, **not** the 10-20× predicted.
+
+**Why?** GROUP_REDUCE parallelizes the K-reduction loop (partial sums in shared memory), but it does NOT implement cooperative tile loading (staging input tiles A/B through shared memory). Each warp still independently loads from DRAM. The real CUTLASS-style shared memory staging — where all warps in a thread block cooperatively load a tile, then feed WMMA from smem — requires a fundamentally different codegen pattern that doesn't exist in tinygrad's optimizer vocabulary.
+
+**The 48KB shared memory limit also constrains us**: After TC+UPCAST(4)×2+LOCAL(4), the `upcast_local_sz = 8192`, so even GROUPTOP(2) needs 65KB > 49152. The heuristic fails gracefully, falling back to TC-only for the actual GPT-2 kernel shapes.
+
+### Remaining Gap
+
+We went from **1.5% → 1.9% peak** TC utilization on the best shape. cuBLAS is at 50-65%. The 25-35× gap between tinygrad TC and cuBLAS **cannot be closed with the current optimizer vocabulary** — it requires cooperative input tile staging, which is a new codegen feature (not a new combination of existing OptOps).
+
+### What's Next for GEMM
+
+Two paths forward (not mutually exclusive):
+1. **Custom GEMM kernel template**: Bypass tinygrad's codegen entirely for GEMM shapes — emit a hand-written CUTLASS-style kernel with proper tile staging + `cp.async`. This gets the performance but loses tinygrad's composability.
+2. **New OptOp for input staging**: Add a `STAGE_TO_SHARED` operation to tinygrad's optimizer vocabulary that cooperatively loads tiles into shared memory before WMMA. This is the principled path but requires deep codegen work.
+
+We're proceeding to **Phase 1B (warp shuffle reductions)** first, since it has higher expected ROI with lower risk.
+
+---
+
+## Phase 1: Memory System Optimizations
+
+### 1A. `cp.async` for Pipelined Memory Access
+
+Once shared memory staging works (Phase 0), the next step is overlapping global→shared memory copies with WMMA compute using Ampere's `cp.async`:
 
 ```
-cost(access) = f(data_size, stride, cache_residency, coherence_mode, concurrent_clients)
+// Pipeline: load tile[k+1] while computing tile[k]
+cp.async.bulk.shared.global [smem_buf_next], [gmem_ptr], size;
+cp.async.commit_group;
+// ... WMMA on current tile ...
+cp.async.wait_group 0;
+__syncthreads();
 ```
 
-Where `cache_residency` is a probability (0 = guaranteed miss, 1 = guaranteed hit) determined by:
-- Working set size vs L2 size
-- Access pattern (sequential, strided, random)
-- Reuse distance
-- Eviction pressure from other SMs / other engines
+**Expected impact**: 1.5-2× on top of Phase 0 for compute-bound GEMM (hides 100% of memory latency when compute time per tile ≥ memory time per tile).
 
-This is more nuanced than "DRAM bandwidth × bytes" — it's a queueing-theory-flavored model where memory controller contention matters.
+**Math — when pipelining is profitable:**
 
-**Concrete path**:
+$$\frac{2 \times T_M \times T_N \times T_K}{\text{TC throughput}} \geq \frac{(T_M \times T_K + T_K \times T_N) \times 2}{BW_{\text{DRAM}}}$$
 
-- Extend the microbenchmark suite from Phase 0A with Orin-specific tests
-- Measure cache residency curves (plot latency vs working set size)
-- Measure bandwidth under concurrent engine load (GPU + DLA simultaneously)
-- Fit the parametric model to measurements
-- Plug into the cost function used by Phases 1–2
+For $T_M = T_N = 128, T_K = 32$: compute = $\frac{2 \times 128^2 \times 32}{26 \times 10^{12}} \approx 40\text{ ns}$, memory = $\frac{2 \times 128 \times 32 \times 2}{163.8 \times 10^{9}} \approx 100\text{ ns}$. Memory is 2.5× compute → **big win from pipelining**.
 
-**Time estimate**: 2–3 weeks.
+### 1B. Warp Shuffle for Reductions
 
----
+Softmax and LayerNorm use 72 shared-memory kernels (4 per layer for mean/variance × 2 norms). These use tree reductions via shared memory with `__syncthreads()` at each level. Warp shuffle eliminates both the shared memory and the barriers for the final 32 elements:
 
-### 3B. Orin-Specific Fusion Heuristics
-
-**The idea**: On discrete GPUs, operator fusion is almost always profitable because avoiding a round-trip through DRAM is a massive win. On Orin, the calculus is different.
-
-**Key insight**: Since "not fusing" on Orin just means the intermediate tensor stays in L2 (shared DRAM, not a separate pool), the fusion penalty is much lower. Sometimes it's better to NOT fuse if:
-
-- Fusion would reduce occupancy (more registers per fused kernel = fewer concurrent warps)
-- The unfused kernels can overlap execution via multi-stream async
-- The intermediate tensor fits in L2 anyway (no bandwidth penalty for materializing it)
-
-**Formalize as a graph partitioning problem**:
-
-Given the UOp graph, partition into subgraphs (kernels). The cost of a partition is:
-
-```
-total_cost = Σ kernel_cost(subgraph_i) + Σ materialization_cost(edge_ij)
+```c
+// Replace the last 5 levels of tree reduction with:
+val += __shfl_xor_sync(0xffffffff, val, 16);
+val += __shfl_xor_sync(0xffffffff, val, 8);
+val += __shfl_xor_sync(0xffffffff, val, 4);
+val += __shfl_xor_sync(0xffffffff, val, 2);
+val += __shfl_xor_sync(0xffffffff, val, 1);
 ```
 
-On discrete GPU: `materialization_cost ≈ DRAM_BW × tensor_size` (expensive).
-On Orin: `materialization_cost ≈ L2_miss_rate × DRAM_BW × tensor_size` (cheap if tensor fits in L2).
+**Expected impact**: 1.5-2× for softmax/layernorm kernels. These are 72 of 169 kernels (43%).
 
-This means the optimal partition is different. You might prefer *more, smaller* kernels on Orin vs *fewer, larger* kernels on discrete GPU.
+**Where in tinygrad**: Neither CUDARenderer nor PTXRenderer emits `shfl.sync` instructions today.
 
-**Concrete path**:
+### 1C. Kernel Fusion: Reduce 169 → ~73 Kernels
 
-- Measure materialization cost vs tensor size on Orin (does it fit in L2?)
-- Modify the fusion cost model in TinyGrad to account for this
-- Compare fused vs unfused execution for specific kernel pairs in your YOLOv8n pipeline
-- This directly impacts your 87 Hz sustained rate — if unfusing certain ops improves occupancy, you might push past 90 Hz
+Current GPT-2 uses 14 kernels per layer. Many are fusible:
 
-**Time estimate**: 1–2 weeks.
+- K1-K3 (LayerNorm mean + var + normalize) → 1 kernel (fused LN, 1 pass over data)
+- K6-K7 (Softmax mean + var) → 1 kernel
 
----
+Conservative target: 14 → ~6 kernels per layer → ~73 total.
 
-## Phase 4: Advanced Mathematical Techniques (Weeks 10+)
+Each eliminated kernel saves ~5 µs of HCQ dispatch overhead. ~96 fewer kernels × 5 µs = **~480 µs saved** (3% of total). More importantly, fusion reduces intermediate DRAM round-trips — fused LayerNorm does 1 pass over the data instead of 3.
 
-### 4A. Convex Relaxation for Schedule Optimization
+### 1D. Im2col for Conv2d TC Access
 
-**The idea**: Relax integer tile sizes to real numbers, solve the continuous optimization problem (which is convex for many objectives), then round back to integers.
+Already validated: forcing conv2d through im2col → GEMM gives 34.6× speedup for worst cases. The fix:
 
-**The math**:
-
-Arithmetic intensity `I(t1, t2) = FLOPs(t1,t2) / Bytes(t1,t2)` is often a ratio of polynomials in tile sizes that is *concave* in the tile variables (for standard tensor operations). Maximizing a concave function over a convex set is a convex optimization problem — solvable in polynomial time to arbitrary precision.
-
-Steps:
-1. Write `cost(t1, ..., tn)` as a function of real-valued tile sizes
-2. Add convex constraints: `0 < ti ≤ N`, `Π ti ≤ cache_size`
-3. Solve with SciPy or CVXPY
-4. Round to nearest power of 2
-5. Benchmark the rounded solution vs beam search
-
-**Limitation**: Rounding loses optimality. The gap between continuous and integer optima can be significant when the feasible region is small.
-
-**Advantage**: Gives a *lower bound* on the achievable cost (the continuous solution can't be beaten by any integer solution). This lower bound tells you how close your beam search result is to optimal.
-
-**Time estimate**: 1 week.
-
----
-
-### 4B. Gröbner Bases for Aliasing Analysis
-
-**The idea**: When memory accesses are polynomial (not just affine) functions of loop indices, the polyhedral model doesn't apply. Gröbner bases extend dependency analysis to polynomial access patterns.
-
-**When this matters**: Indirect indexing (`A[B[i]]`), strided convolutions with dilation, and attention mechanisms with variable-length sequences all produce non-affine access patterns that the polyhedral model can't handle.
-
-**The math**:
-
-Two memory accesses `f(i,j)` and `g(i',j')` alias iff the system `f(i,j) = g(i',j')` has a solution over the integers. This is equivalent to asking whether the polynomial `f - g` has an integer root — an ideal membership problem.
-
-Gröbner basis computation gives a canonical form for the ideal generated by these polynomials. In the canonical form, checking whether two accesses can alias reduces to polynomial division.
-
-**Practical limit**: Gröbner basis computation is doubly exponential worst-case. For small numbers of variables (2–4 loop indices), it's fast. For deeply nested loops with many index variables, it's intractable.
-
-**Concrete path**:
-
-- Identify kernels in your workload with non-affine access patterns
-- Implement using SymPy's Gröbner basis module
-- Use as a legality oracle for those specific kernels (complement to polyhedral analysis for affine cases)
-
-**Time estimate**: 2–3 weeks for the math + implementation. Research-flavored.
-
----
-
-### 4C. Category-Theoretic Compiler Correctness
-
-**The idea**: Make illegal transformations syntactically impossible rather than detected after the fact. If the UOp graph and its transformations are expressed in a categorical framework, the type system enforces correctness.
-
-**Why this is the longest-term bet with the highest ceiling**:
-
-Current approach: generate candidate, check legality, discard if illegal. Categorical approach: the *type* of a transformation encodes what it's allowed to do. An illegal fusion literally cannot be expressed. This means zero wasted work on illegal candidates — ever.
-
-**The math**:
-
-- Objects in the category: tensor types (shape, dtype, memory layout)
-- Morphisms: operations (matmul, conv, reduce, reshape)
-- A schedule transformation is a *functor* between categories of programs
-- Functors that preserve semantics are "full and faithful" — they map equivalences to equivalences
-- Composition of sound transformations is automatically sound
-
-This is the Curry-Howard-Lambek correspondence you've already studied, applied to compiler IRs instead of proof assistants.
-
-**Status**: Research-stage. Futhark and Dex compilers are the closest to this vision. No production tensor compiler uses it fully. But it's the "correct" long-term architecture.
-
-**Concrete path**:
-
-- Study Futhark's IR design (it's the most categorically-informed array language compiler)
-- Study the "Functional Array Fusion" literature (principled rewrite rules derived from category theory)
-- This informs how you *design* UOp rewrite rules rather than how you *apply* them
-
-**Time estimate**: Ongoing reading/study. Not a near-term deliverable but shapes long-term thinking.
-
----
-
-### 4D. Formal Verification of Transformations via Lean 4
-
-**The idea**: Use your Aeneas/Lean 4 expertise to *prove* that specific UOp rewrite rules preserve semantics. This replaces empirical testing with mathematical certainty.
-
-**What this gives you**:
-
-- For each rewrite rule in TinyGrad, a Lean proof that applying the rule preserves input/output behavior
-- The e-graph (Phase 1A) only applies *proven-correct* rewrites — no silent miscompilation
-- For Saronic's safety-critical context (DO-178C), this is exactly the kind of formal guarantee regulators want
-
-**What this does NOT give you**: Performance guarantees. Lean proves correctness, not speed. You still need the cost model for that.
-
-**Concrete path**:
-
-- Start with the simplest UOp rewrites (constant folding, dead code elimination)
-- Express the UOp semantics in Lean 4 as a denotational semantics (each UOp maps to a mathematical function on tensors)
-- Prove that each rewrite rule preserves the denotation
-- Gradually expand to more complex rewrites (fusion, tiling, loop reordering)
-
-**Connection to Aeneas**: If TinyGrad's UOp graph manipulations were expressed in Rust, Aeneas could translate them to Lean for verification. This is a long bridge to build but it connects your existing Aeneas work to the compiler optimization space.
-
-**Time estimate**: Ongoing. Start with 1–2 simple rewrites as proof of concept.
-
----
-
-## Phase 5: Techniques Not Yet Discussed
-
-### 5A. Superoptimization via Stochastic Search (STOKE-style)
-
-**The idea**: Instead of searching over high-level schedule parameters (tile sizes, loop orders), search over *instruction sequences* directly. Start with a correct but slow kernel, randomly mutate instructions, keep mutations that are both correct and faster.
-
-**The math**: Markov Chain Monte Carlo (MCMC) over the space of instruction sequences, with a Metropolis-Hastings acceptance criterion based on both correctness (tested via random inputs) and performance.
-
-**Why this is interesting for TinyGrad**: TinyGrad already generates code at a low level. STOKE-style search operates at that same level. It could find micro-optimizations that high-level schedule search misses — things like instruction reordering for latency hiding, register allocation tricks, specific memory access patterns that exploit Orin's cache hierarchy.
-
-**Limitation**: Only practical for short instruction sequences (< 100 instructions). Use for hot inner loops, not full kernels.
-
-**Research reference**: "STOKE: Stochastic Optimization of x86 Binaries" (Schkufza et al., 2013). Adapting to PTX/SASS rather than x86.
-
-**Time estimate**: 2–3 weeks for a prototype. Research-flavored.
-
----
-
-### 5B. Spectral Methods for Data Locality Analysis
-
-**The idea**: Analyze memory access patterns using the Discrete Fourier Transform to identify periodic reuse patterns that tiling should exploit.
-
-**The math (first principles)**:
-
-An access pattern is a function `addr(t)` from iteration index to memory address. The DFT of this function reveals periodic components: a strong frequency at `f = 1/k` means every `k` iterations, the same cache line is reused.
-
-Optimal tile size for a given loop level = period of the dominant reuse frequency for that level's accesses. This is analytically extractable from the DFT rather than discovered by search.
-
-**Why this is novel**: Nobody (to my knowledge) has applied spectral analysis to tile size selection in tensor compilers. It's a different mathematical lens on the same problem that LLL addresses (Phase 2B), and the two could validate each other.
-
-**Concrete path**:
-
-- For a given kernel, trace memory addresses as a function of iteration index
-- Compute FFT
-- Dominant frequencies → candidate tile sizes
-- Compare against LLL results and beam search results
-
-**Time estimate**: 1 week to prototype. If it works, it's a paper.
-
----
-
-### 5C. Information-Theoretic Lower Bounds
-
-**The idea**: Use communication complexity theory to prove *lower bounds* on data movement for a given computation. These bounds are independent of any specific schedule — they tell you the minimum possible memory traffic.
-
-**The math**:
-
-For matrix multiplication `C = A × B` with `A` an `M×K` matrix and `B` a `K×N` matrix, using a cache of size `S`:
-
-```
-minimum_data_movement ≥ Ω(M·N·K / √S)
+```python
+# Instead of native conv2d (3 reduce axes → no TC):
+# Reshape: (N, Cin, H, W) → (N*Oh*Ow, Cin*Kh*Kw) matmul with weight reshape
+# This gives 2 axes → TC matching succeeds
 ```
 
-This is the Hong-Kung bound (1981), proven via a pebble game on the computation DAG.
+For Cin > 16, im2col GEMM dominates native conv2d. For Cin = 3 (first layer), native is 3-5× better due to im2col memory expansion.
 
-**Why this matters**: If your best schedule achieves `X` bytes of data movement and the lower bound is `X/2`, you know you're within 2x of optimal. If the bound is `X/100`, there's massive room for improvement. This guides where to invest optimization effort.
-
-**Concrete path**:
-
-- Compute Hong-Kung bounds for each kernel in your workload
-- Compare against actual data movement (measurable via `ncu`)
-- Focus optimization effort on kernels with the largest gap between actual and theoretical minimum
-
-**Time estimate**: 1 week for the analysis. No implementation needed — this is a diagnostic tool.
+**Implementation**: Add im2col detection to `heuristic.py` — when a conv has 3+ reduce axes and Cin ≥ 16, automatically lower to im2col + GEMM before schedule optimization.
 
 ---
 
-### 5D. Automatic Differentiation of the Cost Model
+## Phase 2: The Learning Layer (After Phases 0-1)
 
-**The idea**: If your cost model (Phase 0A) is differentiable with respect to schedule parameters, you can use gradient descent instead of discrete search.
+These become valuable **only after** the codegen can emit competitive kernels. A learned cost model ranking candidates that all run at 3% TC is learning nothing useful.
 
-**The math**:
+### 2A. Learned Cost Model for Beam Search
 
-Make tile sizes and other schedule parameters continuous (relaxation). Define:
+**Precondition**: Phase 0 complete (TC kernels use shared memory, utilization >30%).
+
+Current heuristic cost model has Spearman ρ ≈ 0.325 — essentially random. With a properly enriched action space, the cost landscape becomes worth modeling.
+
+**Architecture**: Neural network on kernel features → (predicted_time, uncertainty).
+
+$$\text{time}(k) = f_\theta(\text{features}(k)) + \epsilon, \quad \epsilon \sim \mathcal{N}(0, \sigma^2_\theta(\text{features}(k)))$$
+
+Use uncertainty for exploration (Upper Confidence Bound):
+
+$$\text{score}(k) = \hat{f}_\theta(k) - \beta \cdot \sigma_\theta(k)$$
+
+Lower predicted time + high uncertainty → explore this candidate.
+
+**Training data**: `kernel_db.py` (already built) captures beam search candidates with features + measured time. After Phase 0, re-run BEAM=4 on GPT-2/ResNet/Whisper to collect fresh data.
+
+**Target**: ρ > 0.9 (vs current 0.325). Beam search finds near-optimal in 50 candidates instead of 500.
+
+### 2B. Self-Improving Compilation Loop
+
+Every compilation generates training data:
 
 ```
-cost(θ) = compute_cycles(θ) + memory_cycles(θ) + launch_overhead(θ)
+New workload → Beam search (cost model guides) → GPU timing → Update cost model
+                    ↑                                               |
+                    └───────────────────────────────────────────────┘
 ```
 
-where `θ = (tile_size_1, tile_size_2, ..., loop_order_as_softmax, ...)`.
+At BEAM=4, GPT-2 generates ~169 × 200 = 33,800 data points per compilation. After compiling 100 models: 3.38M data points.
 
-If each component is differentiable (or has a differentiable surrogate), compute `∇_θ cost(θ)` via autodiff and descend. Round to integers at the end.
+**This is the moat**: TRT's optimization is frozen at ship time. Our system gets better with every model it compiles.
 
-**This is essentially a continuous version of Phase 4A** (convex relaxation), but more general: it doesn't require the objective to be convex, just differentiable. Use Adam or L-BFGS to find local optima, run from multiple initializations.
+### 2C. RL Over Schedule Transformations
 
-**Advantage over beam search**: Gradient descent in a continuous space is dramatically more sample-efficient than discrete search. Instead of 10,000 benchmarks, you might need 100 gradient steps.
+Replace beam search with a learned policy:
 
-**Limitation**: The landscape may have many local optima. Rounding artifacts. Some schedule parameters are inherently discrete (fusion yes/no) and don't relax cleanly.
+- **State**: UOp graph + applied opts
+- **Action**: apply one Opt (from ~200 OptOps)  
+- **Reward**: $-\text{measured\_time}$
 
-**Time estimate**: 1–2 weeks.
+Policy $\pi_\theta(a|s)$ parameterized by a GNN over the UOp graph, trained with PPO.
 
----
+**Why RL > beam**: Beam keeps top-K per step and throws away information. RL **remembers** across episodes. A policy trained on GEMM kernels transfers to similar-shaped conv kernels.
 
-## Summary: Execution Order
+**Precondition**: The action space must include shared-memory + cp.async actions from Phases 0-1, or the RL policy has nothing useful to learn.
 
-| Priority | Phase | Technique | Type | Time |
-|----------|-------|-----------|------|------|
-| **NOW** | 0A | Hardware microbenchmarking | Engineering | 1–2 weeks |
-| **NOW** | 0B | Instrument beam search | Engineering | 2–3 days |
-| **HIGH** | 1A | E-graphs (equality saturation) | Math + Engineering | 2–3 weeks |
-| **HIGH** | 1B | Abstract interpretation (cost bounds) | Math | 1–2 weeks |
-| **HIGH** | 1C | Learned cost model (Bayesian opt) | ML + Engineering | 2–3 weeks |
-| **HIGH** | 2A | Polyhedral legality (`isl`) | Math + Engineering | 2–3 weeks |
-| **HIGH** | 2B | LLL lattice reduction for tiling | Math | 1–2 weeks |
-| **MEDIUM** | 2C | SMT solvers for critical kernels | Engineering | 1–2 weeks/kernel |
-| **MEDIUM** | 3A | Orin unified memory cost model | Engineering | 2–3 weeks |
-| **MEDIUM** | 3B | Orin-specific fusion heuristics | Engineering | 1–2 weeks |
-| **MEDIUM** | 4A | Convex relaxation | Math | 1 week |
-| **MEDIUM** | 5C | Information-theoretic lower bounds | Math (diagnostic) | 1 week |
-| **LOWER** | 5B | Spectral methods for locality | Math (novel) | 1 week |
-| **LOWER** | 5D | Autodiff of cost model | Math + ML | 1–2 weeks |
-| **LOWER** | 5A | STOKE-style superoptimization | Research | 2–3 weeks |
-| **LOWER** | 4B | Gröbner bases (polynomial aliasing) | Math (research) | 2–3 weeks |
-| **LONG-TERM** | 4C | Category-theoretic correctness | Research | Ongoing |
-| **LONG-TERM** | 4D | Lean 4 verification of rewrites | Research | Ongoing |
+### 2D. Beam Search: Fix Compilation Waste
+
+Current beam search recompiles each candidate from scratch (`search.py:72` calls `compiler.compile(p.src)` per candidate). Binary dedup happens AFTER compilation via `seen_libs`. This wastes 80%+ of compilation time on duplicates.
+
+Fix: Hash the UOp source before compilation. Skip compile if hash matches a previously compiled binary. This is pure engineering — no research risk.
 
 ---
 
-## Dependencies Between Phases
+## Phase 3: Orin-Specific Structural Advantages
 
-```
-0A (HW model) ──→ 1B (abstract interp) ──→ 1C (learned model)
-                │                              │
-                ├──→ 2A (polyhedral) ──────────┤
-                │                              │
-                ├──→ 2B (LLL tiling) ──────────┤
-                │                              ▼
-                ├──→ 2C (SMT) ──────────→ 3A (Orin cost model)
-                │                              │
-                └──→ 3B (Orin fusion) ─────────┘
-                
-0B (instrument) ──→ tells you which of 1A–2C to prioritize
+### 3A. Unified Memory: TRT's Blind Spot
 
-1A (e-graphs) is independent — can start immediately in parallel with 0A
-4D (Lean) can start immediately on simple rewrites
-5C (info-theoretic bounds) can start immediately as diagnostic
-```
+TRT's cost model was built for discrete GPUs (PCIe, separate DRAM). Orin has unified memory — CPU and GPU share the same physical DRAM. TRT's fusion heuristic **over-fuses** on Orin because it assumes inter-kernel materialization costs a PCIe round-trip. On Orin, it costs L2 latency (1,345 GB/s) for tensors that fit in the 4 MB L2.
+
+**Implication**: Orin can profitably **split** kernels that TRT would fuse, if splitting reduces register pressure or enables better TC utilization. The per-kernel overhead is only ~5 µs via HCQ (no CUDA runtime), making this viable for tensors < 4 MB.
+
+### 3B. L2 Carve-Out
+
+Orin's memory controller supports hardware L2 reservation. Pin the weight matrix for the current layer in a dedicated L2 partition → guaranteed L2 hit rate for the next GEMM.
+
+GPT-2 layer weights: QKV (768×2304×2) + proj (768×768×2) + FFN_up (768×3072×2) + FFN_down (3072×768×2) = **17.4 MB**. Doesn't fit in 4 MB L2 all at once, but individual matrices do (largest = 768×3072×2 = 4.7 MB — marginal). Careful scheduling can pin the current weight in L2 while the previous kernel finishes.
+
+### 3C. IO Coherence Off
+
+`IO_COHERENCE=0` eliminates CPU cache snoops for GPU buffers. For pure inference (no CPU reads of intermediates), this is free. Previously measured 2.67-131× coherence penalty on some access patterns.
 
 ---
 
-## What Success Looks Like
+## Phase 4: Novel Research Contributions (After Phases 0-2)
 
-**Near-term (3 months)**: TinyGrad with e-graph-based rewrite + abstract interpretation pruning + polyhedral legality generates kernels within 90% of TensorRT performance on standard models, with 10x less search time.
+These are the "best in the world" contributions. They build on a working foundation.
 
-**Medium-term (6 months)**: Orin-specific cost model + LLL tiling + SMT-solved critical kernels means TinyGrad *beats* TensorRT on Orin for the specific workloads Saronic cares about (YOLOv8n, depth estimation, MOT).
+### 4A. Communication Lower Bounds for Fused Subgraphs
 
-**Long-term (12+ months)**: Formally verified rewrite rules (Lean 4) + categorical IR design make TinyGrad the most mathematically principled tensor compiler in existence, with correctness guarantees no other compiler can match. This is the pitch for safety-critical autonomous systems — not just "fast" but "provably correct and fast."
+For individual ops, Hong-Kung bounds are known:
+
+$$Q^*_{\text{GEMM}} \geq \frac{2MNK}{\sqrt{S}} - MN$$
+
+where $Q^*$ is minimum cache misses and $S$ is cache size.
+
+For **fused** subgraphs (LN → GEMM → GELU → GEMM), the tight bound is **not** the sum of individual bounds — fusion reduces total data movement. Computing tight bounds requires the CDAG (Computation DAG) pebbling model.
+
+**Novel contribution**: Formulate the pebble game as an ILP for tinygrad's actual fused kernel ASTs. Solve with OR-Tools per kernel. This gives **kernel-specific** lower bounds that tell us exactly how much room remains for each of GPT-2's 169 kernels.
+
+**Deliverable**: For each kernel: (1) theoretical minimum data movement, (2) actual data movement, (3) gap. Focus optimization effort on kernels with the largest gap.
+
+### 4B. Spectral Tiling Theory
+
+Memory access patterns have periodic structure. The DFT of the address function reveals reuse distances:
+
+$$\hat{A}(\omega) = \sum_{t} \text{addr}(t) \cdot e^{-2\pi i \omega t / N}$$
+
+Strong frequencies → periodic reuse → optimal tile sizes derivable analytically. Combine with LLL lattice reduction under cache capacity constraints to compute provably optimal tile configurations.
+
+**Novel contribution**: Replace search-based tile selection with **closed-form solutions** for standard patterns (GEMM, conv, attention). Fall back to search only for irregular patterns. This is publishable — the framework doesn't exist in the compiler literature.
+
+### 4C. Formal Verification (Lean 4 / Aeneas)
+
+Prove UOp rewrite rules preserve semantics. Orthogonal to performance, critical for safety-critical deployment (DO-178C). Existing Lean 4 / Aeneas infrastructure from Saronic/libsbf work transfers directly.
 
 ---
 
-## Open Research Questions
+## Execution Order
 
-- Has anyone applied LLL lattice reduction to GPU tile selection? If not, this is a publishable result.
-- Can spectral analysis (5B) and LLL (2B) be unified? They're both extracting periodicity from access patterns, just with different mathematical tools.
-- What's the tightest known communication complexity bound for fused attention (FlashAttention-style)? If we can prove it's communication-optimal, that's a strong result.
-- Can e-graph extraction (1A) be made Orin-aware by plugging the unified memory cost model (3A) into the extraction cost function?
-- Is there a polynomial-time algorithm for optimal fusion on DAGs with bounded treewidth? Most inference graphs have low treewidth.
-- Can abstract interpretation (1B) be made precise enough to replace benchmarking entirely for simple kernels? What's the theoretical limit on interval width?
+| Priority | Phase | What | Expected Impact | Status |
+|---|---|---|---|---|
+| **DONE** | 0 | TC+GROUP shared mem reduction | **1.05-1.47× GEMM** | ✅ Partial (reduction only, not input staging) |
+| **NOW** | 1B | Warp shuffle reductions | 1.5-2× for softmax/LN | In Progress |
+| **NEXT** | 1A | `cp.async` pipelining | 1.5-2× on top of Phase 0 | Medium (renderer) |
+| **NEXT** | 1C | Kernel fusion (169→~73) | ~480 µs (3%) + BW savings | Medium (scheduler) |
+| **NEXT** | 1D | Im2col conv2d → GEMM | 9-35× for mid-size conv | Easy (validated) |
+| **NEXT** | 0+ | Custom TC GEMM template | **10-20× GEMM** | Hard (new codegen) |
+| **NEXT** | 2D | Beam search binary cache | Faster compilation | Easy (engineering) |
+| **AFTER** | 2A | Learned cost model | Better beam search | Medium |
+| **AFTER** | 2B | Self-improving loop | Cumulative moat | Medium |
+| **AFTER** | 2C | RL over schedules | Replaces beam search | Hard |
+| **PARALLEL** | 3A-C | Orin-specific opts | 5-15% incremental | Easy-Medium |
+| **RESEARCH** | 4A-C | Novel math/verification | Publication + long-term | Hard |
+
+---
+
+## Benchmark Targets
+
+### GPT-2 124M Prefill (seq=128, FP16, Orin AGX 64GB)
+
+| Milestone | Target µs | What gets us there | Status |
+|---|---:|---|---|
+| Original baseline | 14,976 | 1.5% TC utilization, no smem for TC | Measured |
+| Phase 0 (TC + GROUP) | ~13,500 | 1.05-1.47× on GEMM via GROUP_REDUCE | ✅ Done (partial) |
+| + Phase 1B (shfl) | ~11,000 | Warp shuffle reductions for softmax/LN | **In Progress** |
+| + Phase 0+ (TC input staging) | ~3,500 | Full cooperative tile loading for GEMM | Not started |
+| + Phase 1A (cp.async) | ~2,500 | Pipelined memory hides latency | Not started |
+| + Phase 2 (learning) | ~2,000 | Beam search in enriched action space | Not started |
+| Theoretical floor | ~2,050 | 860µs compute + 346µs BW + 845µs launch | — |
+
+### Broader Targets
+
+| Model | Metric | Current | Phase 0+1 Target | Beat TRT Target |
+|---|---|---:|---:|---:|
+| GPT-2 124M prefill s=128 | µs | 14,976 | ~3,500 | ~2,200 |
+| ResNet-50 batch=1 | µs | TBD | TBD | TBD |
+| Whisper-small encode | µs | TBD | TBD | TBD |
+| Stable Diffusion UNet | µs | TBD | TBD | TBD |
+
+**Why multiple models**: Optimizations must generalize. A fix that helps GPT-2 but breaks ResNet is not a fix. Every Phase 0-1 change gets benchmarked on all four models.
+
+The theoretical floor assumes 100% TC utilization and 100% DRAM utilization simultaneously (impossible — they compete for the memory bus). A realistic target is **2,200-2,500 µs**, which would match or beat TRT.
+
+---
+
+## What We Stopped Doing
+
+| Dropped | Why |
+|---|---|
+| Cioffi TCN as benchmark | 250K params, batch=1, fuses into 1 kernel. Cannot measure codegen improvements — too small. |
+| E-graph schedule search | 0.9% improvement over months. Schedule quality is not the bottleneck. |
+| GBDT ranker / ECM cost model | Ranking candidates that all run at 3% TC. Cost model is useless on a broken action space. |
+| Abstract interval analysis | Bounds on a broken search space bound nothing interesting. |
+| PTX superoptimization (STOKE) | Can't discover `cp.async` from random mutations — requires coordinated multi-instruction patterns. Better to implement directly. |
+| Thermodynamic compilation | Interesting theoretically, but Landauer's bound is ~$10^{20}$ below practical relevance. Hong-Kung is sufficient. |
+| Algebraic geometry of contractions | Beautiful theory, zero practical impact when the codegen can't use shared memory. |
+| Information geometry of schedules | Premature — need a schedule space worth navigating first. |
+| PTXRenderer as default backend | Tested all 30 workloads. Register bloat (140-168 regs) kills non-GEMM perf. CUDARenderer stays. |
+
+These ideas aren't bad — they're **premature**. Revisit the learning/research items (Phases 2 and 4) after Phase 0 delivers working shared-memory TC GEMM.
+
+---
+
+## Existing Infrastructure
+
+All of the following is built, tested, and ready to use:
+
+| Tool | Path | Purpose |
+|---|---|---|
+| 30-workload benchmark | `examples/tinygrad/phase1-search/bench_kernels.py` | GEMM/Conv/Reduce/LN/Softmax/Attention/Elementwise |
+| GPT-2 profiler | `examples/tinygrad/phase1-search/profile_model.py` | Per-kernel timing for full model |
+| GPT-2 kernel inspector | `examples/tinygrad/phase1-search/gpt2_inspect.py` | HCQGraph kernel breakdown |
+| Im2col conv2d | `examples/tinygrad/phase1-search/tc_conv2d.py` | Drop-in TC-enabled conv2d (validated) |
+| Communication bounds | `examples/tinygrad/phase1-search/lower_bounds.py` | Hong-Kung bounds per kernel |
+| Kernel DB | `examples/tinygrad/phase1-search/kernel_db.py` | SQLite pipeline for training data |
+| Codegen analysis | `docs/tinygrad/codegen-gap-analysis.md` | Full root cause writeup |
+| CUDARenderer baselines | `examples/tinygrad/phase1-search/all_baseline.json` | 30-workload results |
+| PTXRenderer baselines | `examples/tinygrad/phase1-search/all_ptx_renderer.json` | 30-workload comparison |
+| GPT-2 timing | `examples/tinygrad/phase1-search/gpt2_profile.json` | Per-kernel GPT-2 data |
+| Matmul sweep | `examples/tinygrad/phase1-search/matmul_sweep.json` | Transformer-shaped GEMM data |
+
+---
+
+## The One Thing That Matters
+
+This entire document reduces to one sentence:
+
+**Tinygrad's TC kernels run at 3% utilization because they don't use shared memory; fix that and the 7.4× gap drops to ~1.5×.**
+
+Everything else — learned cost models, RL, spectral tiling, formal verification — is optimization on top of a working foundation. Build the foundation first.

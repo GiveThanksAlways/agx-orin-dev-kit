@@ -1,0 +1,293 @@
+{
+  "model": "matmuls",
+  "workloads": [
+    {
+      "name": "attn_qkv",
+      "M": 128,
+      "K": 768,
+      "N": 2304,
+      "median_us": 1139.5500000000002,
+      "tflops": 0.3975120284322759,
+      "tc_pct": 1.528892417047215,
+      "uses_tc": true,
+      "n_kernels": 1,
+      "kernels": [
+        {
+          "idx": 0,
+          "name": "r_2_18_32_4_2_2_4_4_48_2",
+          "global_size": [
+            18,
+            2,
+            1
+          ],
+          "local_size": [
+            32,
+            4,
+            1
+          ],
+          "uses_tc": true,
+          "has_shfl": false,
+          "has_shared": false,
+          "has_cp_async": false,
+          "src_lines": 248
+        }
+      ]
+    },
+    {
+      "name": "attn_proj",
+      "M": 128,
+      "K": 768,
+      "N": 768,
+      "median_us": 956.0305,
+      "tflops": 0.15793946322842212,
+      "tc_pct": 0.6074594739554697,
+      "uses_tc": true,
+      "n_kernels": 1,
+      "kernels": [
+        {
+          "idx": 0,
+          "name": "r_2_6_32_4_2_2_4_4_48_2",
+          "global_size": [
+            6,
+            2,
+            1
+          ],
+          "local_size": [
+            32,
+            4,
+            1
+          ],
+          "uses_tc": true,
+          "has_shfl": false,
+          "has_shared": false,
+          "has_cp_async": false,
+          "src_lines": 249
+        }
+      ]
+    },
+    {
+      "name": "ffn_up",
+      "M": 128,
+      "K": 768,
+      "N": 3072,
+      "median_us": 758.751,
+      "tflops": 0.7960184250169028,
+      "tc_pct": 3.0616093269880875,
+      "uses_tc": true,
+      "n_kernels": 1,
+      "kernels": [
+        {
+          "idx": 0,
+          "name": "r_2_24_32_4_2_2_4_4_48_2",
+          "global_size": [
+            24,
+            2,
+            1
+          ],
+          "local_size": [
+            32,
+            4,
+            1
+          ],
+          "uses_tc": true,
+          "has_shfl": false,
+          "has_shared": false,
+          "has_cp_async": false,
+          "src_lines": 248
+        }
+      ]
+    },
+    {
+      "name": "ffn_down",
+      "M": 128,
+      "K": 3072,
+      "N": 768,
+      "median_us": 1352.75,
+      "tflops": 0.4464829244132323,
+      "tc_pct": 1.7172420169739702,
+      "uses_tc": true,
+      "n_kernels": 1,
+      "kernels": [
+        {
+          "idx": 0,
+          "name": "r_2_6_32_4_2_2_4_4_192_2",
+          "global_size": [
+            6,
+            2,
+            1
+          ],
+          "local_size": [
+            32,
+            4,
+            1
+          ],
+          "uses_tc": true,
+          "has_shfl": false,
+          "has_shared": false,
+          "has_cp_async": false,
+          "src_lines": 248
+        }
+      ]
+    },
+    {
+      "name": "matvec_qkv",
+      "M": 1,
+      "K": 768,
+      "N": 2304,
+      "median_us": 529.807,
+      "tflops": 0.006679685243871825,
+      "tc_pct": 0.02569109709181471,
+      "uses_tc": false,
+      "n_kernels": 1,
+      "kernels": [
+        {
+          "idx": 0,
+          "name": "r_24_32_3_192_4",
+          "global_size": [
+            24,
+            1,
+            1
+          ],
+          "local_size": [
+            32,
+            1,
+            1
+          ],
+          "uses_tc": false,
+          "has_shfl": false,
+          "has_shared": false,
+          "has_cp_async": false,
+          "src_lines": 36
+        }
+      ]
+    },
+    {
+      "name": "matvec_up",
+      "M": 1,
+      "K": 768,
+      "N": 3072,
+      "median_us": 527.967,
+      "tflops": 0.008937285853093092,
+      "tc_pct": 0.03437417635805036,
+      "uses_tc": false,
+      "n_kernels": 1,
+      "kernels": [
+        {
+          "idx": 0,
+          "name": "r_32_32_3_192_4",
+          "global_size": [
+            32,
+            1,
+            1
+          ],
+          "local_size": [
+            32,
+            1,
+            1
+          ],
+          "uses_tc": false,
+          "has_shfl": false,
+          "has_shared": false,
+          "has_cp_async": false,
+          "src_lines": 36
+        }
+      ]
+    },
+    {
+      "name": "batched_attn",
+      "M": 1536,
+      "K": 128,
+      "N": 128,
+      "median_us": 376.3515,
+      "tflops": 0.13373574437726435,
+      "tc_pct": 0.5143682476048629,
+      "uses_tc": true,
+      "n_kernels": 1,
+      "kernels": [
+        {
+          "idx": 0,
+          "name": "r_24_32_4_2_2_4_4_8_2",
+          "global_size": [
+            24,
+            1,
+            1
+          ],
+          "local_size": [
+            32,
+            4,
+            1
+          ],
+          "uses_tc": true,
+          "has_shfl": false,
+          "has_shared": false,
+          "has_cp_async": false,
+          "src_lines": 247
+        }
+      ]
+    },
+    {
+      "name": "im2col_14",
+      "M": 196,
+      "K": 2304,
+      "N": 512,
+      "median_us": 1578.525,
+      "tflops": 0.2929456397586354,
+      "tc_pct": 1.1267139990716748,
+      "uses_tc": false,
+      "n_kernels": 1,
+      "kernels": [
+        {
+          "idx": 0,
+          "name": "r_49_8_16_4_4_576_4",
+          "global_size": [
+            8,
+            49,
+            1
+          ],
+          "local_size": [
+            16,
+            1,
+            1
+          ],
+          "uses_tc": false,
+          "has_shfl": false,
+          "has_shared": false,
+          "has_cp_async": false,
+          "src_lines": 61
+        }
+      ]
+    },
+    {
+      "name": "im2col_28",
+      "M": 784,
+      "K": 1152,
+      "N": 256,
+      "median_us": 1041.518,
+      "tflops": 0.44398850139891965,
+      "tc_pct": 1.7076480823035372,
+      "uses_tc": true,
+      "n_kernels": 1,
+      "kernels": [
+        {
+          "idx": 0,
+          "name": "r_49_2_32_4_2_2_4_72_2",
+          "global_size": [
+            2,
+            49,
+            1
+          ],
+          "local_size": [
+            32,
+            4,
+            1
+          ],
+          "uses_tc": true,
+          "has_shfl": false,
+          "has_shared": false,
+          "has_cp_async": false,
+          "src_lines": 97
+        }
+      ]
+    }
+  ]
+}
