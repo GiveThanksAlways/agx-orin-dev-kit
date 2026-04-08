@@ -15,7 +15,12 @@
       let
         pkgs = import nixpkgs {
           inherit system;
-          config.allowUnfree = true;
+          config = {
+            allowUnfree = true;
+            cudaSupport = true;
+            cudaCapabilities = [ "8.7" ];
+            cudaForwardCompat = false;
+          };
           overlays = [
             jetpack-nixos.overlays.default
             (final: _: { inherit (final.nvidia-jetpack6) cudaPackages; })
@@ -49,8 +54,9 @@
           CC = "${pkgs.clang}/bin/clang";
           CXX = "${pkgs.clang}/bin/clang++";
 
-          # build.rs reads these three env vars
+          # build.rs reads these four env vars
           TENSORRT_LIBRARIES = "${pkgs.lib.getLib cuda.tensorrt}/lib";
+          TENSORRT_INCLUDE_DIRS = "${pkgs.lib.getDev cuda.tensorrt}/include";
           CUDA_INCLUDE_DIRS = "${pkgs.lib.getDev cuda.cuda_cudart}/include";
           CUDA_LIBRARIES = "${pkgs.lib.getLib cuda.cuda_cudart}/lib";
 
@@ -68,6 +74,11 @@
             (pkgs.lib.getLib cuda.tensorrt)
             jetpack.l4t-cuda
             pkgs.stdenv.cc.cc
+          ];
+
+          # cudarc emits -lcuda; the driver stub lives in l4t-cuda
+          LIBRARY_PATH = pkgs.lib.makeLibraryPath [
+            jetpack.l4t-cuda
           ];
 
           LIBCLANG_PATH = "${pkgs.libclang.lib}/lib/";
