@@ -2,6 +2,8 @@
 
 The Rust API stayed intentionally stable. The refactor was internal, but the docs and safety contract were tightened so the Rust surface now describes the real runtime invariant.
 
+> The hardware constraint behind the API contract: captured CUDA graphs contain pre-built push buffers with frozen QMDs. Every QMD references specific device pointer addresses and grid dimensions. If the caller changes pointers or batch size between capture and replay, the frozen QMDs point to invalid memory or dispatch the wrong number of thread blocks. See [00-gpu-fundamentals.md §3-4](00-gpu-fundamentals.md) for QMD and push buffer details.
+
 ---
 
 ## Public graph API did not change

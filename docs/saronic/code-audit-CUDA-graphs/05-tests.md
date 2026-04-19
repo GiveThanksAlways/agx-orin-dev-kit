@@ -2,6 +2,8 @@
 
 The original graph tests stayed, and the landed refactor added targeted regression tests for the exact failure modes found in review.
 
+> Tests validate that the hardware invariants described in [00-gpu-fundamentals.md](00-gpu-fundamentals.md) are preserved: captured QMDs remain valid after normal inference mutates the main context, and the pre-built push buffer survives failed re-capture attempts.
+
 ---
 
 ## What the new tests cover
@@ -16,7 +18,7 @@ Flow:
 
 Why it matters:
 
-This is the direct proof that replay no longer depends on a shared mutable TensorRT context.
+This is the direct proof that replay no longer depends on a shared mutable TensorRT context. At the hardware level: the QMDs frozen in the captured graph (with `grid_dim` for batch=1 and `constant_buf[0]` pointing to the original tensor addresses) must remain valid even after `infer()` calls `prepare_context(*mContext, ...)` with different shape bindings and tensor addresses on the **separate** `mContext`. In the old code, both paths used the same context — so `infer()` would overwrite the shape bindings that the captured QMDs depended on.
 
 ---
 
@@ -31,7 +33,7 @@ Flow:
 
 Why it matters:
 
-This validates the new swap-on-success capture flow. The old graph survives a failed re-capture attempt.
+This validates the new swap-on-success capture flow. `CapturedGraph::capture()` builds the new graph in a temporary `std::unique_ptr` — which means constructing a new `IExecutionContext`, running the warm-up enqueue, and attempting `cudaStreamBeginCapture`. If any step fails, the temporary is destroyed and `mCapturedGraph` still points to the original pre-built push buffer with its valid QMDs. The old code destroyed the existing graph **before** attempting re-capture, so a failure would strand the engine with no graph at all.
 
 ---
 
@@ -45,7 +47,7 @@ Flow:
 
 Why it matters:
 
-This closes a real coverage gap from the earlier audit notes. Multi-input address binding now has explicit graph-path coverage.
+This closes a real coverage gap from the earlier audit notes. Each input tensor gets a separate `setTensorAddress()` call during `prepare_context()`, which means the captured QMDs for each layer reference **different** constant buffer entries depending on which inputs that layer consumes. Multi-input models have more complex QMD argument layouts, and this test proves the capture path handles them correctly.
 
 ---
 

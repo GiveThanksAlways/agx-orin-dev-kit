@@ -1,5 +1,39 @@
 # When CUDA Graphs Matter — Industry, Research, and Edge
 
+> **Prerequisite:** [00-gpu-fundamentals.md](00-gpu-fundamentals.md) explains the hardware command path. This document applies that model to real workloads.
+
+---
+
+## The dispatch overhead model — from first principles
+
+Before looking at specific use cases, let's build a quantitative model. From [00-gpu-fundamentals.md §8](00-gpu-fundamentals.md), the CPU work for one `enqueueV3()` call is:
+
+```
+T_dispatch = T_trt_shape_bind + T_trt_algo_select + N × T_cuLaunchKernel + T_driver_gpfifo
+           ≈ (5-15 µs)       + (2-5 µs)          + N × (1-3 µs)        + (1-2 µs)
+```
+
+For a 6-layer MLP (N ≈ 6-12 kernels), this is roughly **15-50 µs** of CPU work.
+
+With CUDA Graphs:
+
+```
+T_replay = T_cudaGraphLaunch ≈ 2-5 µs
+```
+
+The speedup is:
+
+```
+Speedup = (T_dispatch + T_gpu_compute) / (T_replay + T_gpu_compute)
+```
+
+This formula tells you everything:
+- When `T_gpu_compute` is small (small model) → speedup approaches `T_dispatch / T_replay` ≈ **5-10×**
+- When `T_gpu_compute` is large (big model) → speedup approaches **1.0×**
+- The crossover where graphs stop mattering: when `T_gpu_compute >> T_dispatch`
+
+On Orin, this crossover is around **10 ms of GPU compute** — roughly a YOLOv8-m at 640² or a ResNet-50 at batch=32.
+
 ---
 
 ## Where CUDA Graphs are used today
@@ -37,21 +71,25 @@ RL environments (Isaac Gym, MuJoCo) run thousands of parallel simulations. The p
 
 ## Are they useful on Jetson / edge?
 
-**Yes, and arguably MORE useful than on datacenter GPUs.** Here's why:
+**Yes, and arguably MORE useful than on datacenter GPUs.** The hardware architecture explains why.
 
-### The CPU is weaker
+### The CPU is weaker — dispatch takes longer to execute
 
-Datacenter GPUs sit behind Xeon/EPYC CPUs with 4-5 GHz clocks and massive caches. The CPU dispatch overhead (TRT shape binding, cuLaunchKernel calls, driver bookkeeping) runs fast on those CPUs.
+Dispatch overhead (TRT shape binding, QMD construction via `cuLaunchKernel`, driver bookkeeping) is **CPU-bound code** — it runs on the ARM Cortex-A78AE cores, not on the GPU. The Orin's CPU cores run at 2.2 GHz with comparatively small caches (64 KB L1, 2 MB shared L2). A datacenter Xeon runs the same driver code at 4-5 GHz with 32+ MB of L3 cache.
 
-The Orin's Cortex-A78AE cores run at 2.2 GHz with smaller caches. The **same TRT dispatch code takes longer** on the weaker CPU, making dispatch overhead a larger fraction of total inference time. CUDA Graphs eliminate that CPU work entirely.
+The same `cuLaunchKernel()` call — which constructs a 64-byte QMD, writes ~20 GPU method words into a push buffer, and appends a GPFIFO entry — takes proportionally longer on the weaker CPU. CUDA Graphs eliminate that CPU work entirely, so the **weaker the CPU, the bigger the relative win**.
 
-### The GPU is smaller
+### The GPU is smaller — compute/dispatch ratio is worse
 
-On an A100, YOLOv8-n FP16 takes ~0.3ms of GPU compute. The ~0.5ms dispatch overhead is significant but not dominant.
+On an A100 (108 SMs, 312 tensor cores), a small MLP finishes in <0.1 ms of GPU compute. The dispatch overhead (~0.5 ms) is significant but not dominant.
 
-On the Orin, YOLOv8-n 320² FP16 takes ~1.6ms of GPU compute. But the total wall time is 2.0ms — meaning ~0.4ms is dispatch/overhead. That's **20% of total time** that CUDA Graphs can reclaim.
+On the Orin (16 SMs, 64 tensor cores), the same MLP takes longer because there are fewer SMs to parallelize across. But the dispatch overhead is the **same or worse** (slower CPU). This shifts the compute/dispatch ratio toward dispatch.
 
-For smaller models, the ratio is even more dramatic. The Cioffi TCN (250K params) goes from 625µs → 328µs with CUDA Graphs on Orin — a **1.9x speedup**, because dispatch overhead was *half* the total.
+### Unified memory means command submission is cheap — but the rest isn't
+
+The Orin's unified memory architecture (see [00-gpu-fundamentals.md §6](00-gpu-fundamentals.md)) means GPFIFO entries and push buffers don't need PCIe DMA to reach the GPU — they're in shared DRAM. This makes the lowest-level submission (the GPFIFO write + doorbell) very fast.
+
+But that's the **smallest** component of dispatch overhead. The expensive parts — TRT shape binding, algorithm selection, N × QMD construction in the CUDA driver — are pure CPU computation that doesn't benefit from unified memory. CUDA Graphs skip all of it.
 
 ### Measured numbers on this Orin
 
@@ -66,7 +104,7 @@ From actual benchmarks on the AGX Orin 64GB (MAXN, JetPack 6):
 
 The pattern is clear: **smaller model = bigger relative speedup**, because dispatch overhead is a larger fraction of total time.
 
-### Tail latency is the real story on edge
+### Tail latency is the real story on edge — and GPU semaphores explain it
 
 The most compelling Orin result isn't the median speedup — it's the P99:
 
@@ -75,9 +113,19 @@ The most compelling Orin result isn't the median speedup — it's the P99:
 | YOLOv8-n 320² | **3.37×** | **1.14×** |
 | YOLOv8-n 640² | ~1.2× | **1.04×** |
 
-Without graphs, 1-in-100 YOLOv8-n 320² inferences takes **3.4× longer** than the median — a 5+ ms spike on a model that's normally 2ms. These spikes come from TRT's internal memory management, algorithm re-selection, and CUDA driver housekeeping. With CUDA Graphs, all of that is frozen. The P99 drops to within 14% of the median.
+Without graphs, 1-in-100 YOLOv8-n 320² inferences takes **3.4× longer** than the median. Where do these spikes come from?
 
-For a real-time system with a hard deadline (e.g., "perception must complete in 5ms or we miss the control loop tick"), eliminating tail latency spikes is more valuable than improving median throughput.
+**Hardware-level spike sources (all eliminated by CUDA Graphs):**
+
+1. **TRT algorithm re-selection.** TRT's cuDNN heuristic sometimes re-evaluates algorithm choices, touching a lookup table that may be evicted from the CPU's small L1 cache. On the Orin's 64 KB L1, this happens more frequently than on a Xeon's cache.
+
+2. **CUDA driver internal memory management.** The driver maintains a pool for push buffers and QMD staging. When the pool needs expansion (a kernel allocation path), it hits the kernel-mode driver (`nvidia.ko` on Tegra), which can block for microseconds on memory mapping.
+
+3. **GPU context state writeback.** When `prepare_context()` writes new tensor addresses via `setTensorAddress()`, TRT may trigger internal state sync to ensure the execution context's memory is coherent. This is eliminated when the context is frozen.
+
+4. **Timeline semaphore contention.** Without graphs, each `cuLaunchKernel` writes its own timeline WAIT/SIGNAL pair. If the driver's semaphore bookkeeping collides with a stream sync or event query from another thread, you get a lock contention spike in the driver.
+
+With CUDA Graphs, **all of these are frozen at capture time.** The replay path touches no mutable TRT state, no driver memory pool, no semaphore bookkeeping. The pre-built push buffer goes straight to the GPFIFO. The GPU's hardware semaphores sequence the kernels. No CPU-side decision can cause a spike.
 
 ---
 
@@ -87,17 +135,21 @@ For a real-time system with a hard deadline (e.g., "perception must complete in 
 
 If GPU compute takes 20ms and dispatch takes 0.5ms, CUDA Graphs save 0.5ms → 2.5% speedup. Not worth the engineering complexity.
 
+Using the dispatch model from the top of this document: when `T_gpu_compute >> T_dispatch`, the speedup formula approaches 1.0×. The pre-built push buffer still saves CPU cycles, but the GPU is the bottleneck and the CPU work was never on the critical path.
+
 Rule of thumb: if your model takes **>10ms** on the target GPU, graph overhead is noise. Focus on model optimization (quantization, pruning, TensorRT layer fusion) instead.
 
-### Dynamic shapes
+### Dynamic shapes — QMDs become invalid
 
-CUDA Graphs capture a fixed execution path. If your batch size, sequence length, or image resolution changes between calls, the captured graph is invalid and must be re-captured. Re-capture is expensive (~same cost as the first enqueue), so if shapes change every call, graphs are pure overhead.
+CUDA Graphs capture a fixed execution path. At the hardware level, this means every QMD field is frozen: `grid_dim` (determined by batch size), `program_address` (determined by algorithm selection), `constant_buf[0]` (determined by tensor addresses). If your batch size, sequence length, or image resolution changes between calls, the frozen QMDs contain wrong values and the captured graph is invalid.
 
-Workaround: pre-capture graphs for a few common shape configurations (batch=1, batch=4, batch=8) and select at runtime. This is what TensorRT-LLM does for decode.
+Re-capture is expensive (~same cost as the first enqueue), so if shapes change every call, graphs are pure overhead.
+
+Workaround: pre-capture graphs for a few common shape configurations (batch=1, batch=4, batch=8) and select at runtime. This is what TensorRT-LLM does for decode — each bucket gets its own `cudaGraphExec_t` with correctly-sized QMDs.
 
 ### Models with control flow
 
-If the model contains `if` statements, dynamic loops, or early exits that change the execution graph between calls, CUDA Graphs can't capture them. Everything inside the captured stream must be deterministic.
+If the model contains `if` statements, dynamic loops, or early exits that change the execution graph between calls, CUDA Graphs can't capture them. The push buffer is a **linear sequence** of GPU methods — there is no conditional branch instruction at the PBDMA level. Everything inside the captured stream must be deterministic.
 
 ---
 

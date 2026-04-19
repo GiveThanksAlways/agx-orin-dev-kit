@@ -41,7 +41,7 @@ Each `rm_alloc(parent, class, params)` returns an integer handle. `rm_control(ha
 
 ## Background: How nvgpu Differs from RM
 
-RM is a monolithic object manager — everything goes through `NV_ESC_RM_ALLOC` and `NV_ESC_RM_CONTROL` on a single fd. nvgpu exposes separate device files with specialized ioctls:
+RM is a monolithic object manager, everything goes through `NV_ESC_RM_ALLOC` and `NV_ESC_RM_CONTROL` on a single fd. nvgpu exposes separate device files with specialized ioctls:
 
 | Concept | RM (desktop) | nvgpu (Tegra) |
 |---------|-------------|---------------|
@@ -54,7 +54,7 @@ RM is a monolithic object manager — everything goes through `NV_ESC_RM_ALLOC` 
 | GPU VA mapping | RM `MAP_MEMORY` | `MAP_BUFFER_EX` on AS fd |
 | Doorbell | PCI BAR MMIO at BAR0 + offset | mmap ctrl fd → write `work_submit_token` to offset 0x90 |
 
-nvgpu uses 5 ioctl magic bytes — `'G'` (ctrl), `'A'` (address space), `'T'` (TSG), `'H'` (channel), `'N'` (nvmap) — each on its own fd.
+nvgpu uses 5 ioctl magic bytes: `'G'` (ctrl), `'A'` (address space), `'T'` (TSG), `'H'` (channel), `'N'` (nvmap), each on its own fd.
 
 ## The Three Bugs
 
@@ -62,7 +62,128 @@ nvgpu uses 5 ioctl magic bytes — `'G'` (ctrl), `'A'` (address space), `'T'` (T
 
 Desktop allocates a single 3MB `gpfifo_area` buffer and puts both channels' rings + USERD pages inside it at different offsets. nvgpu's `SETUP_BIND` maps the **entire** dmabuf into the channel's internal GPU VA. With 3MB, this consumed enough channel VA that the GR context allocation (`ALLOC_OBJ_CTX`) had no room → kernel WARNING → CE halt → system freeze.
 
-Fix: allocate 64KB for `gpfifo_area` (just enough for the CPU-side view), then create per-channel small nvmap dmabufs for the ring (entries × 8 bytes) and USERD (4KB). `MAP_FIXED` overlays them at the correct offsets within the gpfifo_area's CPU mmap. nvgpu sees small dmabufs, tinygrad sees the same contiguous layout it expects.
+Fix: allocate 64KB for `gpfifo_area` (just enough for the CPU-side view), then create per-channel small nvmap dmabufs for the GPFIFO (entries × 8 bytes) and USERD (4KB). `MAP_FIXED` overlays them at the correct offsets within the gpfifo_area's CPU mmap. nvgpu sees small dmabufs, tinygrad sees the same contiguous layout it expects.
+
+`ops_nv.py` hands us fixed offsets it picked for this channel: `params.gpFifoOffset` (GPFIFO) and `params.userdOffset[0]` (USERD), both relative to `gpfifo_area`'s base. Our job is to make sure a CPU read/write at those exact addresses hits the per-channel dmabuf pages the GPU is bound to.
+
+**BEFORE — Desktop (discrete GPU, RM): one buffer, GPU sees all of it.**
+
+```text
+gpfifo_area — single ~3 MB allocation
+cpu_base -->┌─────────────────────────────────────────────────┐
+            │                                                 │
+            │  ┌──────────────┐      ┌────────────┐           │
+            │  │    GPFIFO    │      │   USERD    │           │
+            │  └──────────────┘      └────────────┘           │
+            │  ^                     ^                        │
+            │  gpfifo_offset         userd_offset             │
+            │                                                 │
+            └─────────────────────────────────────────────────┘
+```
+
+**AFTER — Dev kit (Orin, nvgpu): same offsets, GPFIFO & USERD are per-channel dmabufs.**
+
+```text
+gpfifo_area — 64 KB CPU mmap (virtual addresses in our process)
+cpu_base -->┌─────────────────────────────────────────────────┐
+            │                                                 │
+            │  ╔══════════════╗      ╔════════════╗           │
+            │  ║    GPFIFO    ║      ║   USERD    ║           │  PTEs here
+            │  ║ (gpfifo_fd)  ║      ║ (userd_fd) ║           │  were rewritten
+            │  ╚══════════════╝      ╚════════════╝           │  by MAP_FIXED
+            │  ^                     ^                        │  to point at
+            │  gpfifo_offset         userd_offset             │  the per-channel
+            │  (same VA as before)   (same VA as before)      │  dmabuf pages
+            │                                                 │
+            └─────────────────────────────────────────────────┘
+
+SETUP_BIND tells the GPU:
+  "this channel's GPFIFO lives in gpfifo_fd, USERD lives in userd_fd."
+```
+
+`ops_nv.py` never changes — it writes GPFIFO entries at `cpu_base + gpfifo_off` and GP_PUT at `cpu_base + userd_off`. Those are just virtual addresses; `MAP_FIXED` rewired their PTEs so the DRAM underneath is now the dmabuf pages `SETUP_BIND` also gave the GPU.
+
+Layered view (Desktop / RM) — one allocation, both page tables wired up by RM:
+
+```text
+   ops_nv.py writes to VA (cpu_base + gpfifo_off)
+   |
+   v
+   +---------------------------------------------------+
+   |  CPU page table                                   |
+   |    VA (gpfifo_off)  -->  page Pa                  |   <- PTE from RM_ALLOC(gpfifo_area)
+   +---------------------------------------------------+
+                              |
+                              v
+   +---------------------------------------------------+
+   |  DRAM                                             |
+   |    page Pa   [ GPFIFO entries ]                   |   (one physical page, shared between CPU and GPU)
+   +---------------------------------------------------+
+                              ^
+                              |
+   +---------------------------------------------------+
+   |  GPU page table                                   |
+   |    GPU_VA_gpfifo  -->  page Pa                    |   <- PTE from RM_ALLOC(gpfifo_area)
+   +---------------------------------------------------+
+                              ^
+                              |
+   GPU engine reads from GPU_VA_gpfifo
+```
+
+One RM call produced both PTEs for the same physical page. No stitching, no MAP_FIXED — the kernel did it all in one shot.
+
+Layered view (Orin / nvgpu) — same shape, but we had to stitch it ourselves:
+
+```text
+   ops_nv.py writes to VA (cpu_base + gpfifo_off)
+   |
+   v
+   +---------------------------------------------------+
+   |  CPU page table                                   |
+   |    VA (gpfifo_off)  -->  page Pb                  |   <- PTE from MAP_FIXED(gpfifo_fd)
+   +---------------------------------------------------+
+                              |
+                              v
+   +---------------------------------------------------+
+   |  DRAM                                             |
+   |    page Pb   [ GPFIFO entries ]                   |   (one physical page, shared between CPU and GPU)
+   +---------------------------------------------------+
+                              ^
+                              |
+   +---------------------------------------------------+
+   |  GPU page table                                   |
+   |    GPU_VA_gpfifo  -->  page Pb                    |   <- PTE from SETUP_BIND(gpfifo_fd)
+   +---------------------------------------------------+
+                              ^
+                              |
+   GPU engine reads from GPU_VA_gpfifo
+```
+
+Both PTEs were programmed from the same `gpfifo_fd`, so they land on the same physical page. The CPU store is immediately visible to the GPU. Same end-state as the desktop layered view — just reached by two separate ioctls (`MAP_FIXED` for CPU, `SETUP_BIND` for GPU) instead of one `RM_ALLOC`.
+
+Submit hot path — two writes into two different mappings:
+
+```text
+   CPU                                          GPU
+   ---                                          ---
+   1. append entries at cpu_base+gpfifo_off     |
+   2. bump GP_PUT   at cpu_base+userd_off       |   (GPU doesn't know yet)
+                                                |
+   3. write token -> BAR[0x90] -----------------+--> "go read GP_PUT"
+                                                |
+                                                v
+                                      GPU reads USERD.GP_PUT,
+                                      then fetches GPFIFO entries
+```
+
+**Explain like I'm five.** Imagine `gpfifo_area` is a big empty coloring book (64 KB). `ops_nv.py` has a dumb rule: "I will always write my to-do list at page 3, and my 'new stuff ready!' flag at page 7." It doesn't know or care what kind of paper is in the book.
+
+On desktop, all the pages are the same paper, so that works fine. On Tegra, the GPU kernel (`nvgpu`) only accepts its own special per-channel paper (dmabufs), and if you hand it the *whole* coloring book it burns up all the channel's memory space and crashes.
+
+So we do a sleight of hand: keep the coloring book, but use `MAP_FIXED` to swap out just pages 3 and 7 with the real GPU-approved paper. Now:
+- `ops_nv.py` still writes to "page 3" and "page 7" — same code, same pointer math, nothing to change.
+- The GPU reads from the two small dmabufs, which are exactly the pages the CPU just wrote to.
+- The doorbell ("go look!") is a totally separate thing — a button on a different board (the usermode BAR), not a page in the coloring book. You press it once after writing, and the GPU wakes up.
 
 ### 2. CWD Race (QMD Signal Path)
 

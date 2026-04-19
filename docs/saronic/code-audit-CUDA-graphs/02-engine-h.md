@@ -2,6 +2,8 @@
 
 The public CUDA graph API stayed intentionally small. The meaningful header change was not the method list; it was the ownership model behind it.
 
+> For background on QMDs and execution contexts, see [00-gpu-fundamentals.md](00-gpu-fundamentals.md).
+
 ---
 
 ## Public API stayed stable
@@ -28,7 +30,7 @@ std::unique_ptr<CapturedGraph> mCapturedGraph;
 
 A captured graph is now modeled as a distinct owned object instead of two CUDA fields hanging off the main engine.
 
-That matters because a valid replay object is more than `cudaGraph_t` plus `cudaGraphExec_t`. It is also tied to a specific prepared TensorRT execution context.
+That matters because a valid replay object is more than `cudaGraph_t` plus `cudaGraphExec_t`. It is also tied to a specific prepared TensorRT execution context — the context whose `setInputShape()` and `setTensorAddress()` calls determined the QMD fields (grid dimensions, constant buffer pointers, program addresses) frozen in the captured graph. If that context is mutated, the frozen QMDs become inconsistent with TRT's internal state.
 
 ---
 
@@ -43,13 +45,13 @@ void enqueue_prepared(... ) const;
 
 Why this split exists:
 
-- `prepare_context` handles shape validation, batch checks, and tensor-address binding.
-- `enqueue_prepared` assumes the context is already configured and only performs `enqueueV3`.
+- `prepare_context` handles shape validation, batch checks, and tensor-address binding. These operations configure the `IExecutionContext` — setting the values that will become QMD fields when `enqueueV3()` triggers `cuLaunchKernel()` calls.
+- `enqueue_prepared` assumes the context is already configured and only performs `enqueueV3`. This is where TensorRT dispatches all layers, each producing one or more `cuLaunchKernel()` calls that construct QMDs and write GPU methods (WAIT + QMD + LAUNCH + SIGNAL) into push buffers.
 
 That lets the implementation reuse one validation path across two different contexts:
 
-- `mContext` for normal inference
-- the dedicated replay context inside `CapturedGraph` for graph capture/replay
+- `mContext` for normal inference — QMDs are built and submitted fresh each call
+- the dedicated replay context inside `CapturedGraph` for capture — QMDs are built and recorded into the graph structure, then frozen into a pre-built push buffer at `cudaGraphInstantiate()`
 
 ---
 
